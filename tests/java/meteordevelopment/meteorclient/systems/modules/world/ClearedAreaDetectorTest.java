@@ -21,6 +21,7 @@ public final class ClearedAreaDetectorTest {
         check(ClearedAreas.classify(Blocks.DEEPSLATE.defaultBlockState()) == (WALL | STONE), "natural deepslate is target stone, not a built floor");
         check(ClearedAreas.classify(Blocks.POLISHED_DEEPSLATE.defaultBlockState()) == (WALL | BUILT), "modern floor material");
         check(ClearedAreas.classify(Blocks.BEDROCK.defaultBlockState()) == (WALL | BEDROCK), "bedrock marker");
+        scanOrigins();
         floors();
         targetStone();
         smallerStonePatches();
@@ -29,6 +30,17 @@ public final class ClearedAreaDetectorTest {
         bedrockGaps();
         shafts();
         groups();
+    }
+
+    private static void scanOrigins() {
+        BlockPos player = new BlockPos(3, 64, 3);
+        BlockPos camera = new BlockPos(-17, -10, 32);
+        check(ClearedAreas.scanCenter(player, camera, ClearedAreas.ScanOrigin.Player).equals(new ChunkPos(0, 0)),
+            "player origin remains the default center");
+        check(ClearedAreas.scanCenter(player, camera, ClearedAreas.ScanOrigin.Camera).equals(new ChunkPos(-2, 2)),
+            "camera origin follows the camera across negative chunk boundaries");
+        check(ClearedAreas.scanCenter(player, new BlockPos(16, 3, -1), ClearedAreas.ScanOrigin.Camera).equals(new ChunkPos(1, -1)),
+            "camera scans move when crossing a chunk boundary");
     }
 
     private static void floors() {

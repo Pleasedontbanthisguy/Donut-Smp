@@ -15,7 +15,7 @@ import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.meteorclient.utils.world.TickRate;
 
 public class LagNotifierHud extends HudElement {
-    public static final HudElementInfo<LagNotifierHud> INFO = new HudElementInfo<>(Hud.GROUP, "lag-notifier", "Displays if the server is lagging in ticks.", LagNotifierHud::new);
+    public static final HudElementInfo<LagNotifierHud> INFO = new HudElementInfo<>(Hud.GROUP, "lag-notifier", "Shows how long ago the last server time update arrived.", LagNotifierHud::new);
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgScale = settings.createGroup("Scale");
@@ -32,7 +32,7 @@ public class LagNotifierHud extends HudElement {
 
     private final Setting<SettingColor> textColor = sgGeneral.add(new ColorSetting.Builder()
         .name("text-color")
-        .description("A.")
+        .description("Text color for the lag notice.")
         .defaultValue(new SettingColor())
         .build()
     );
@@ -116,8 +116,8 @@ public class LagNotifierHud extends HudElement {
     }
 
     private void render(HudRenderer renderer, String right, Color rightColor) {
-        double x2 = renderer.text("Time since last tick ", x, y, textColor.get(), shadow.get(), getScale());
-        x2 = renderer.text(right, x2, y, rightColor, shadow.get(), getScale());
+        double x2 = renderer.text("No server time update for ", x, y, textColor.get(), shadow.get(), getScale());
+        x2 = renderer.text(right + " s", x2, y, rightColor, shadow.get(), getScale());
 
         setSize(x2 - x, renderer.textHeight(shadow.get(), getScale()));
     }

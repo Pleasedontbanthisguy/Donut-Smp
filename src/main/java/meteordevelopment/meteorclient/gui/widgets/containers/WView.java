@@ -68,7 +68,7 @@ public abstract class WView extends WVerticalList {
         super.onCalculateWidgetPositions();
 
         if (moveAfterPositionWidgets) {
-            scroll = Math.clamp(scroll, 0, actualHeight - height);
+            scroll = Math.clamp(scroll, 0, maxScroll());
             targetScroll = scroll;
 
             moveCells(0, -scroll);
@@ -107,14 +107,14 @@ public abstract class WView extends WVerticalList {
             }
         }
 
-        if (focused) {
+        if (focused && height > 0) {
             double preScroll = scroll;
             double mouseDelta = mouseY - lastMouseY;
 
             //scroll += Math.round(theme.scale(mouseDelta + mouseDelta * ((height / actualHeight) * 0.7627725)));
             //scroll += Math.round(theme.scale(mouseDelta * (1 / (height / actualHeight))));
             scroll += Math.round(mouseDelta * ((actualHeight - handleHeight() / 2) / height));
-            scroll = Math.clamp(scroll, 0, actualHeight - height);
+            scroll = Math.clamp(scroll, 0, maxScroll());
 
             targetScroll = scroll;
 
@@ -126,7 +126,7 @@ public abstract class WView extends WVerticalList {
     @Override
     public boolean onMouseScrolled(double amount) {
         if (!scrollOnlyWhenMouseOver || mouseOver) {
-            double max = actualHeight - height;
+            double max = maxScroll();
             double previousTarget = targetScroll;
 
             targetScroll -= Math.round(theme.scale(amount * 40));
@@ -152,7 +152,7 @@ public abstract class WView extends WVerticalList {
 
     private void updateScroll(double delta) {
         double preScroll = scroll;
-        double max = actualHeight - height;
+        double max = maxScroll();
 
         if (Math.abs(targetScroll - scroll) < 1) scroll = targetScroll;
         else if (targetScroll > scroll) {
@@ -185,7 +185,7 @@ public abstract class WView extends WVerticalList {
     }
 
     protected double handleHeight() {
-        return height / actualHeight * height;
+        return actualHeight > 0 ? Math.min(height, height / actualHeight * height) : height;
     }
 
     protected double handleX() {
@@ -193,7 +193,13 @@ public abstract class WView extends WVerticalList {
     }
 
     protected double handleY() {
-        return y + (height - handleHeight()) * (scroll / (actualHeight - height));
+        double max = maxScroll();
+        return max > 0 ? y + (height - handleHeight()) * (scroll / max) : y;
+    }
+
+    private double maxScroll() {
+        // Layout can enlarge the viewport after its content was measured.
+        return Math.max(0, actualHeight - height);
     }
 
     public boolean isWidgetInView(WWidget widget) {

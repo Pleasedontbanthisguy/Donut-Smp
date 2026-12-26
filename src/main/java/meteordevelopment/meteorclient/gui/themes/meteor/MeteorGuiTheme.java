@@ -28,8 +28,8 @@ import meteordevelopment.meteorclient.gui.widgets.input.WSlider;
 import meteordevelopment.meteorclient.gui.widgets.input.WTextBox;
 import meteordevelopment.meteorclient.gui.widgets.pressable.*;
 import meteordevelopment.meteorclient.renderer.text.TextRenderer;
+import meteordevelopment.meteorclient.renderer.text.VanillaTextRenderer;
 import meteordevelopment.meteorclient.settings.*;
-import meteordevelopment.meteorclient.systems.accounts.Account;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
@@ -50,10 +50,102 @@ public class MeteorGuiTheme extends GuiTheme {
 
     // General
 
+    public final TracingBoardTrim tracingBoardTrim = new TracingBoardTrim();
+
+    public final Setting<MenuOrnament> menuOrnament = sgGeneral.add(new EnumSetting.Builder<MenuOrnament>()
+        .name("menu-ornament")
+        .description("Add tracing board geometry to panel borders and the active tab. Layout and colors stay the same.")
+        .defaultValue(MenuOrnament.Standard)
+        .build()
+    );
+
+    public enum MenuOrnament {
+        Standard, TracingBoard;
+
+        @Override
+        public String toString() {
+            return this == TracingBoard ? "Tracing Board" : name();
+        }
+    }
+
+    public boolean usesTracingBoard() {
+        return menuOrnament.get() == MenuOrnament.TracingBoard;
+    }
+
     public final Setting<Boolean> classicPanels = sgGeneral.add(new BoolSetting.Builder()
         .name("classic-panels")
         .description("Use compact draggable category panels. Turn off for the searchable workspace.")
         .defaultValue(true)
+        .build()
+    );
+
+    public enum ClassicPanelStyle { V3, Original }
+
+    public final Setting<ClassicPanelStyle> classicPanelStyle = sgGeneral.add(new EnumSetting.Builder<ClassicPanelStyle>()
+        .name("classic-panel-style")
+        .description("Choose V3-inspired category panels or the original panel appearance.")
+        .defaultValue(ClassicPanelStyle.V3)
+        .onChanged(_ -> {
+            if (mc.gui.screen() instanceof WidgetScreen screen) screen.invalidate();
+        })
+        .build()
+    );
+
+    public boolean usesV3Panels() {
+        return classicPanels.get() && classicPanelStyle.get() == ClassicPanelStyle.V3;
+    }
+
+    public final Setting<Boolean> v3HeaderSymbols = sgGeneral.add(new BoolSetting.Builder()
+        .name("v3-header-symbols")
+        .description("Show category and navigation symbols in V3 panels. Item icons take priority.")
+        .defaultValue(true)
+        .visible(this::usesV3Panels)
+        .build()
+    );
+
+    public final Setting<Boolean> v3StackedPanels = sgGeneral.add(new BoolSetting.Builder()
+        .name("v3-stacked-panels")
+        .description("Stack shorter V3 panels within columns so taller panels can show more modules.")
+        .defaultValue(true)
+        .visible(this::usesV3Panels)
+        .build()
+    );
+
+    public final Setting<Boolean> v3UtilityPanels = sgGeneral.add(new BoolSetting.Builder()
+        .name("v3-utility-panels")
+        .description("Show compact Friends, Profiles and Macros panels in the classic menu.")
+        .defaultValue(false)
+        .visible(this::usesV3Panels)
+        .onChanged(_ -> {
+            if (mc.gui.screen() instanceof WidgetScreen screen) screen.invalidate();
+        })
+        .build()
+    );
+
+    public final Setting<Boolean> v3MenuBadge = sgGeneral.add(new BoolSetting.Builder()
+        .name("v3-menu-badge")
+        .description("Show the client badge in free space at the bottom of the V3 menu.")
+        .defaultValue(true)
+        .visible(this::usesV3Panels)
+        .build()
+    );
+
+    public final Setting<Boolean> v3PixelFont = sgGeneral.add(new BoolSetting.Builder()
+        .name("v3-pixel-font")
+        .description("Use Minecraft's pixel font in the GUI when V3 panels are selected. Turn off to use your configured font.")
+        .defaultValue(true)
+        .visible(this::usesV3Panels)
+        .onChanged(_ -> {
+            if (mc.gui.screen() instanceof WidgetScreen screen) screen.invalidate();
+        })
+        .build()
+    );
+
+    public final Setting<Boolean> v3TopSearch = sgGeneral.add(new BoolSetting.Builder()
+        .name("v3-top-search")
+        .description("Show a centered search box above V3 panels.")
+        .defaultValue(true)
+        .visible(this::usesV3Panels)
         .build()
     );
 
@@ -74,6 +166,13 @@ public class MeteorGuiTheme extends GuiTheme {
         .name("module-alignment")
         .description("How module titles are aligned.")
         .defaultValue(AlignmentX.Center)
+        .build()
+    );
+
+    public final Setting<Boolean> moduleRowAnimations = sgGeneral.add(new BoolSetting.Builder()
+        .name("module-row-animations")
+        .description("Animate module row hover, press, and enabled states in Classic and Workspace.")
+        .defaultValue(true)
         .build()
     );
 
@@ -105,6 +204,8 @@ public class MeteorGuiTheme extends GuiTheme {
     public final Setting<SettingColor> plusColor = color("plus", "Color of plus button.", new SettingColor(50, 255, 50));
     public final Setting<SettingColor> minusColor = color("minus", "Color of minus button.", new SettingColor(255, 50, 50));
     public final Setting<SettingColor> favoriteColor = color("favorite", "Color of checked favorite button.", new SettingColor(240, 198, 94));
+    public final Setting<SettingColor> v3AccentColor = color("v3-accent", "Header and enabled-check color for V3 panels.", new SettingColor(0, 215, 160));
+    public final Setting<SettingColor> v3BackgroundColor = color("v3-background", "Background color for V3 panels.", new SettingColor(15, 20, 23, 225));
 
     // Text
 
@@ -310,13 +411,13 @@ public class MeteorGuiTheme extends GuiTheme {
     }
 
     @Override
-    public WAccount account(WidgetScreen screen, Account<?> account) {
-        return w(new WMeteorAccount(screen, account));
+    public WWidget module(Module module, String title) {
+        return w(new WMeteorModule(module, title));
     }
 
     @Override
-    public WWidget module(Module module, String title) {
-        return w(new WMeteorModule(module, title));
+    public WWidget settingResult(Module module, String title, Runnable open) {
+        return w(new WMeteorModule(module, title, open));
     }
 
     @Override
@@ -402,7 +503,7 @@ public class MeteorGuiTheme extends GuiTheme {
 
     @Override
     public TextRenderer textRenderer() {
-        return TextRenderer.get();
+        return usesV3Panels() && v3PixelFont.get() ? VanillaTextRenderer.COMPACT_GUI : TextRenderer.get();
     }
 
     @Override

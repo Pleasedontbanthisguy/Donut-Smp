@@ -250,6 +250,17 @@ public abstract class WidgetScreen extends Screen {
             || (ctrl && input.key() == KEY_V && fromClipboard());
     }
 
+    protected void focusTextBox(WTextBox target) {
+        // Unfocus editors before moving keyboard input to the requested field.
+        var focused = new ArrayList<WTextBox>();
+        loopWidgets(root, widget -> {
+            if (widget instanceof WTextBox textBox && textBox != target && textBox.isFocused()) focused.add(textBox);
+        });
+        for (WTextBox textBox : focused) textBox.setFocused(false);
+        target.setFocused(true);
+        target.setCursorMax();
+    }
+
     public void keyRepeated(KeyEvent input) {
         if (locked) return;
 
@@ -298,16 +309,21 @@ public abstract class WidgetScreen extends Screen {
         RENDERER.setAlpha(1);
         RENDERER.end();
 
-        boolean tooltip = RENDERER.renderTooltip(graphics, mouseX, mouseY, delta / 20);
+        if (debug) DEBUG_RENDERER.render(root);
 
-        if (debug) {
-            DEBUG_RENDERER.render(root);
-            if (tooltip) DEBUG_RENDERER.render(RENDERER.tooltipWidget);
-        }
+        Utils.scaledProjection();
+    }
 
+    /** Render after the extracted menu layers, so custom-font tooltips stay above them. */
+    public boolean renderCustomTooltip(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
+        int s = mc.getWindow().getGuiScale();
+        Utils.unscaledProjection();
+        boolean tooltip = RENDERER.renderTooltip(graphics, mouseX * s, mouseY * s, delta / 20);
+        if (debug && tooltip) DEBUG_RENDERER.render(RENDERER.tooltipWidget);
         Utils.scaledProjection();
 
         runAfterRenderTasks();
+        return tooltip;
     }
 
     protected void runAfterRenderTasks() {
@@ -443,8 +459,9 @@ public abstract class WidgetScreen extends Screen {
                 calculateSize();
                 calculateWidgetPositions();
 
-                double x = mc.mouseHandler.getScaledXPos(mc.getWindow());
-                double y = mc.mouseHandler.getScaledYPos(mc.getWindow());
+                double scale = mc.getWindow().getGuiScale();
+                double x = mc.mouseHandler.getScaledXPos(mc.getWindow()) * scale;
+                double y = mc.mouseHandler.getScaledYPos(mc.getWindow()) * scale;
 
                 valid = true;
                 mouseMoved(x, y, x, y);

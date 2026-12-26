@@ -83,12 +83,17 @@ public class ServerCommand extends Command {
         }));
 
         builder.then(literal("tps").executes(_ -> {
-            float tps = TickRate.INSTANCE.getTickRate();
+            var estimate = TickRate.INSTANCE.getObservedTickRate();
+            if (estimate.isEmpty()) {
+                info("Waiting for enough server time updates to estimate TPS.");
+                return SINGLE_SUCCESS;
+            }
+            double tps = estimate.getAsDouble();
             ChatFormatting color;
             if (tps > 17.0f) color = ChatFormatting.GREEN;
             else if (tps > 12.0f) color = ChatFormatting.YELLOW;
             else color = ChatFormatting.RED;
-            info("Current TPS: %s%.2f(default).", color, tps);
+            info("Estimated TPS: %s%.2f(default).", color, tps);
             return SINGLE_SUCCESS;
         }));
     }

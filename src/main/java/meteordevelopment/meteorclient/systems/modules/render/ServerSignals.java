@@ -10,11 +10,13 @@ import meteordevelopment.meteorclient.events.entity.EntityRemovedEvent;
 import meteordevelopment.meteorclient.events.game.GameLeftEvent;
 import meteordevelopment.meteorclient.events.packets.ServerBlockActionEvent;
 import meteordevelopment.meteorclient.events.packets.ServerBlockChangesEvent;
+import meteordevelopment.meteorclient.events.packets.ServerBreakProgressEvent;
 import meteordevelopment.meteorclient.events.packets.ServerEntityActivityEvent;
 import meteordevelopment.meteorclient.events.packets.ServerEntityAnimationEvent;
 import meteordevelopment.meteorclient.events.packets.ServerEntityDamageEvent;
 import meteordevelopment.meteorclient.events.packets.ServerEntityStateEvent;
 import meteordevelopment.meteorclient.events.packets.ServerLocatorChangedEvent;
+import meteordevelopment.meteorclient.events.packets.ServerLightUpdateEvent;
 import meteordevelopment.meteorclient.events.packets.ServerParticleEvent;
 import meteordevelopment.meteorclient.events.packets.ServerSignalEvent;
 import meteordevelopment.meteorclient.events.packets.ServerWorldEvent;
@@ -30,6 +32,9 @@ import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.render.NametagUtils;
 import meteordevelopment.meteorclient.utils.render.RenderUtils;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerHudSpace;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerLabel;
+import meteordevelopment.meteorclient.utils.render.WorldMarkerLabelLayout;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.EventHandler;
@@ -62,6 +67,8 @@ import net.minecraft.network.protocol.game.ClientboundEntityEventPacket;
 import net.minecraft.network.protocol.game.ClientboundTakeItemEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelParticlesPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelEventPacket;
+import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
+import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.world.level.block.state.properties.Property;
@@ -81,12 +88,18 @@ import java.util.WeakHashMap;
 public class ServerSignals extends Module {
     private static final Color BACKGROUND = new Color(0, 0, 0, 150);
     private static final long BREAK_UPDATE_WINDOW = 1_000_000_000L;
+    private static final int LIGHT_SECTIONS_PER_TICK = 128;
+    private static final int LIGHT_OFFERS_PER_TICK = 512;
     private final ServerLocatorView locatorView = new ServerLocatorView();
+    private final GlobalEventReports globalReports = new GlobalEventReports();
+    private final WorldMarkerLabelLayout globalLabelLayout = new WorldMarkerLabelLayout();
+    private final Vector3d globalLabelPosition = new Vector3d();
     private final List<LabelBounds> drawnLabels = new ArrayList<>();
     private final Map<GearSlot, Long> breaks = new HashMap<>();
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgActivity = settings.createGroup("Entity Activity");
     private final SettingGroup sgBlockChanges = settings.createGroup("Block Changes");
+    private final SettingGroup sgLightReports = settings.createGroup("Light Reports");
     private final Map<Entity, TrackedState> reportedEntityStates = new WeakHashMap<>();
     private final Set<Entity> newEntities = new HashSet<>();
     private final ServerSignalBuffer entityStateBuffer = new ServerSignalBuffer(64);
@@ -94,6 +107,10 @@ public class ServerSignals extends Module {
     private final ServerSignalBuffer equipmentBuffer = new ServerSignalBuffer(64);
     private final ServerSignalBuffer relationshipBuffer = new ServerSignalBuffer(64);
     private final ServerSignalBuffer blockChangeBuffer = ServerSignalBuffer.latestPerPosition(64);
+    private final ServerSignalBuffer breakReportBuffer = ServerSignalBuffer.latestPerPosition(64);
+    private final ServerSignalBuffer unloadedBlockBuffer = ServerSignalBuffer.latestPerPosition(64);
+    private final ServerSignalBuffer unloadedLightBuffer = ServerSignalBuffer.latestPerPosition(64);
+    private final UnloadedLightReports.PendingQueue pendingLightReports = new UnloadedLightReports.PendingQueue(512);
     private final ServerSignalBuffer projectileBuffer = new ServerSignalBuffer(64);
     private final ServerSignalBuffer blockActionBuffer = ServerSignalBuffer.latestPerPosition(64);
     private final ServerSignalBuffer damageBuffer = new ServerSignalBuffer(64);
@@ -137,8 +154,28 @@ public class ServerSignals extends Module {
 
     private final Setting<Boolean> worldEvents = sgGeneral.add(new BoolSetting.Builder()
         .name("world-events")
-        .description("Show block positions of world events reported by the server.")
+        .description("Show world event reports. Global audio positions do not necessarily identify the source.")
         .defaultValue(true)
+        .onChanged(enabled -> { if (!enabled) globalReports.clear(); })
+        .build()
+    );
+
+    private final Setting<Boolean> globalEventBearings = sgGeneral.add(new BoolSetting.Builder()
+        .name("global-event-bearings")
+        .description("Show approximate directions at receipt for global events. The source position and dimension are unknown.")
+        .defaultValue(true)
+        .visible(worldEvents::get)
+        .onChanged(enabled -> { if (!enabled) globalReports.clear(); })
+        .build()
+    );
+
+    private final Setting<Integer> globalEventSeconds = sgGeneral.add(new IntSetting.Builder()
+        .name("global-event-seconds")
+        .description("How long to show global event reports.")
+        .defaultValue(30)
+        .range(1, 300)
+        .sliderRange(1, 120)
+        .visible(() -> worldEvents.get() && globalEventBearings.get())
         .build()
     );
 
@@ -172,16 +209,44 @@ public class ServerSignals extends Module {
         .description("Show block updates reported by the server, including batched updates.")
         .defaultValue(false)
         .onChanged(enabled -> {
-            if (!enabled) blockChangeBuffer.clear();
+            if (!enabled) {
+                blockChangeBuffer.clear();
+                unloadedBlockBuffer.clear();
+            }
         })
+        .build()
+    );
+
+    private final Setting<Boolean> breakReports = sgBlockChanges.add(new BoolSetting.Builder()
+        .name("break-progress-reports")
+        .description("Mark recent server block-break reports, including reports without a loaded block or tracked actor.")
+        .defaultValue(false)
+        .onChanged(enabled -> { if (!enabled) breakReportBuffer.clear(); })
+        .build()
+    );
+
+    private final Setting<Boolean> unloadedBlockReports = sgBlockChanges.add(new BoolSetting.Builder()
+        .name("unloaded-block-reports")
+        .description("Show server-reported states outside loaded chunks. These reports do not confirm current blocks.")
+        .defaultValue(true)
+        .visible(blockChanges::get)
+        .onChanged(enabled -> unloadedBlockBuffer.clear())
+        .build()
+    );
+
+    private final Setting<Boolean> unloadedLightReports = sgLightReports.add(new BoolSetting.Builder()
+        .name("unloaded-light-reports")
+        .description("Sample received block light in unloaded chunks. Natural sources such as lava can also light a section.")
+        .defaultValue(false)
+        .onChanged(enabled -> { unloadedLightBuffer.clear(); pendingLightReports.clear(); })
         .build()
     );
 
     private final Setting<List<Block>> blockChangeFilter = sgBlockChanges.add(new BlockListSetting.Builder()
         .name("block-change-filter")
-        .description("Show changes where either the previous or reported block matches. Leave empty to show all blocks.")
+        .description("Show changes where either state matches. For unloaded chunks only the reported block is known. Leave empty to show all.")
         .visible(blockChanges::get)
-        .onChanged(blocks -> blockChangeBuffer.clear())
+        .onChanged(blocks -> { blockChangeBuffer.clear(); unloadedBlockBuffer.clear(); })
         .build()
     );
 
@@ -294,10 +359,12 @@ public class ServerSignals extends Module {
     private final ServerSignalBuffer buffer = new ServerSignalBuffer();
     private final ServerSignalBuffer particleBuffer = new ServerSignalBuffer(64);
     private final ServerSignalBuffer worldEventBuffer = new ServerSignalBuffer(64);
-    private final List<ServerSignalBuffer> buffers = List.of(buffer, particleBuffer, worldEventBuffer, blockActionBuffer, damageBuffer, damageSourceBuffer, swingBuffer, pickupBuffer, equipmentBuffer, relationshipBuffer, blockChangeBuffer, projectileBuffer, entityStateBuffer);
+    private final List<ServerSignalBuffer> buffers = List.of(buffer, particleBuffer, worldEventBuffer, blockActionBuffer, damageBuffer, damageSourceBuffer, swingBuffer, pickupBuffer, equipmentBuffer, relationshipBuffer, blockChangeBuffer, breakReportBuffer, unloadedBlockBuffer, unloadedLightBuffer, projectileBuffer, entityStateBuffer);
     private final Vector3d pos = new Vector3d();
     private final Color sideColor = new Color();
     private ClientLevel world;
+    private int lightSectionsRemaining = LIGHT_SECTIONS_PER_TICK;
+    private int lightOffersRemaining = LIGHT_OFFERS_PER_TICK;
 
     public ServerSignals() {
         super(Categories.Render, "server-signals", "Marks recent activity reported by the server.");
@@ -315,6 +382,10 @@ public class ServerSignals extends Module {
         reportedEntityStates.clear();
         breaks.clear();
         locatorView.clear();
+        globalReports.clear();
+        pendingLightReports.clear();
+        lightSectionsRemaining = LIGHT_SECTIONS_PER_TICK;
+        lightOffersRemaining = LIGHT_OFFERS_PER_TICK;
     }
 
     private void syncWorld() {
@@ -368,7 +439,14 @@ public class ServerSignals extends Module {
         String id = Integer.toString(packet.getType());
         if (!ServerSignalFilter.matches(worldEventFilter.get(), id, false)) return;
         BlockPos block = packet.getPos();
-        String label = (packet.isGlobalEvent() ? "Global world event: " : "Level event: ") + id + " (data " + packet.getData() + ")";
+        if (packet.isGlobalEvent()) {
+            // Vanilla may move this position to within 32 blocks of the listener or to a different dimension's listener.
+            if (globalEventBearings.get() && mc.player != null) {
+                globalReports.add(packet.getType(), block, mc.player.getX(), mc.player.getZ(), System.nanoTime());
+            }
+            return;
+        }
+        String label = "Level event: " + id + " (data " + packet.getData() + ")";
         addSignal(worldEventBuffer, label, block.getX() + 0.5, block.getY() + 0.5, block.getZ() + 0.5);
     }
 
@@ -400,6 +478,42 @@ public class ServerSignals extends Module {
         addSignal(blockActionBuffer, label, pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
     }
 
+    public boolean wantsUnloadedLightReports() {
+        return isActive() && unloadedLightReports.get();
+    }
+
+    @EventHandler
+    private void onLightUpdate(ServerLightUpdateEvent event) {
+        if (!unloadedLightReports.get()) return;
+        syncWorld();
+        if (world == null || lightOffersRemaining <= 0) return;
+        ClientboundLightUpdatePacket packet = event.packet();
+        if (world.getChunkSource().hasChunk(packet.x(), packet.z())) return;
+
+        LevelLightEngine engine = world.getChunkSource().getLightEngine();
+        var data = packet.lightData();
+        lightOffersRemaining -= pendingLightReports.offer(packet.x(), packet.z(), data.blockYMask(), data.emptyBlockYMask(), data.blockUpdates(),
+            engine.getMinLightSection(), engine.getLightSectionCount(), lightOffersRemaining, System.nanoTime());
+        processLightReports();
+    }
+
+    private void processLightReports() {
+        if (!unloadedLightReports.get() || world == null || lightSectionsRemaining <= 0) return;
+        long now = System.nanoTime();
+        long duration = (long) (lifetime.get() * 1_000_000_000L);
+        lightSectionsRemaining -= pendingLightReports.drain(lightSectionsRemaining, now, duration, report -> {
+            var section = report.position();
+            double x = (double) section.chunkX() * 16 + 8, y = (double) section.sectionY() * 16 + 8;
+            double z = (double) section.chunkZ() * 16 + 8;
+            if (report.litCells() == 0) unloadedLightBuffer.removeAt(x, y, z);
+            else {
+                unloadedLightBuffer.expire(now, duration);
+                unloadedLightBuffer.add("Block light section (max " + report.maximum() + ", " + report.litCells()
+                    + " lit; chunk unloaded at receipt)", x, y, z, report.receivedAt());
+            }
+        });
+    }
+
     @EventHandler
     private void onBlockChanges(ServerBlockChangesEvent event) {
         if (!blockChanges.get()) return;
@@ -413,8 +527,31 @@ public class ServerSignals extends Module {
         }
     }
 
+    public boolean wantsBreakReports() { return isActive() && breakReports.get(); }
+
+    @EventHandler
+    private void onBreakProgress(ServerBreakProgressEvent event) {
+        if (!breakReports.get()) return;
+        syncWorld();
+        if (world == null) return;
+        var packet = event.packet();
+        if (packet.getProgress() < 0 || packet.getProgress() > 9) return;
+        Entity actor = world.getEntity(packet.getId());
+        BlockPos position = packet.getPos();
+        ServerBreakReports.record(breakReportBuffer, packet, actor == null ? null : actor.getName().getString(),
+            world.getChunkSource().hasChunk(position.getX() >> 4, position.getZ() >> 4), System.nanoTime(),
+            (long) (lifetime.get() * 1_000_000_000L));
+    }
+
     private void markBlockChange(BlockPos pos, BlockState reported) {
-        if (!world.getChunkSource().hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) return;
+        double x = pos.getX() + 0.5, y = pos.getY() + 0.5, z = pos.getZ() + 0.5;
+        if (!world.getChunkSource().hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) {
+            updateUnloadedBlockReport(blockChangeBuffer, unloadedBlockBuffer, pos, reported,
+                blockChangeFilter.get(), unloadedBlockReports.get(), System.nanoTime(),
+                (long) (lifetime.get() * 1_000_000_000L));
+            return;
+        }
+        unloadedBlockBuffer.removeAt(x, y, z);
         BlockState previous = world.getBlockState(pos);
         if (previous == reported || (previous.isAir() && reported.isAir())) return;
 
@@ -434,7 +571,25 @@ public class ServerSignals extends Module {
             if (changes.length() == 0) return;
             label = "Block state: " + after.getName().getString() + " (" + changes + ")";
         }
-        addSignal(blockChangeBuffer, label, pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
+        addSignal(blockChangeBuffer, label, x, y, z);
+    }
+
+    static String unloadedBlockLabel(BlockState reported, List<Block> filter, boolean enabled) {
+        Block block = reported.getBlock();
+        if (!enabled || (!filter.isEmpty() && !filter.contains(block))) return null;
+        return "Server reported " + block.getName().getString() + " (chunk not loaded at receipt)";
+    }
+
+    static void updateUnloadedBlockReport(ServerSignalBuffer loaded, ServerSignalBuffer unloaded, BlockPos pos,
+                                          BlockState reported, List<Block> filter, boolean enabled, long now, long lifetime) {
+        double x = pos.getX() + 0.5, y = pos.getY() + 0.5, z = pos.getZ() + 0.5;
+        // A newer report supersedes the old state even when it does not match the filter.
+        unloaded.removeAt(x, y, z);
+        String label = unloadedBlockLabel(reported, filter, enabled);
+        if (label == null) return;
+        loaded.removeAt(x, y, z);
+        unloaded.expire(now, lifetime);
+        unloaded.add(label, x, y, z, now);
     }
 
     private static <T extends Comparable<T>> void addStateDifference(Property<T> property, BlockState before, BlockState after, StringJoiner changes) {
@@ -679,11 +834,15 @@ public class ServerSignals extends Module {
         long now = System.nanoTime();
         long duration = (long) (lifetime.get() * 1_000_000_000L);
         for (ServerSignalBuffer signalBuffer : buffers) signalBuffer.expire(now, duration);
+        globalReports.expire(now, globalEventSeconds.get() * 1_000_000_000L);
     }
 
     @EventHandler
     private void onTick(TickEvent.Post event) {
         syncWorld();
+        lightSectionsRemaining = LIGHT_SECTIONS_PER_TICK;
+        lightOffersRemaining = LIGHT_OFFERS_PER_TICK;
+        processLightReports();
         newEntities.clear();
         long now = System.nanoTime();
         breaks.values().removeIf(brokenAt -> now - brokenAt >= BREAK_UPDATE_WINDOW);
@@ -705,7 +864,11 @@ public class ServerSignals extends Module {
         for (ServerSignalBuffer signalBuffer : buffers) {
             for (ServerSignalBuffer.Signal signal : signalBuffer.signals()) {
                 double x = signal.x(), y = signal.y(), z = signal.z();
-                event.renderer.box(x - 0.2, y - 0.2, z - 0.2, x + 0.2, y + 0.2, z + 0.2, sideColor, color.get(), ShapeMode.Both, 0);
+                if (signalBuffer == unloadedLightBuffer) {
+                    event.renderer.box(x - 8, y - 8, z - 8, x + 8, y + 8, z + 8, sideColor, color.get(), ShapeMode.Lines, 0);
+                } else {
+                    event.renderer.box(x - 0.2, y - 0.2, z - 0.2, x + 0.2, y + 0.2, z + 0.2, sideColor, color.get(), ShapeMode.Both, 0);
+                }
                 if (tracers.get()) event.renderer.line(RenderUtils.center.x, RenderUtils.center.y, RenderUtils.center.z, x, y, z, color.get());
             }
         }
@@ -721,6 +884,33 @@ public class ServerSignals extends Module {
             }
         }
         renderLocatorLabels(event.graphics);
+        renderGlobalReports(event.graphics);
+    }
+
+    private void renderGlobalReports(GuiGraphicsExtractor graphics) {
+        if (!worldEvents.get() || !globalEventBearings.get() || world == null || mc.player == null
+            || mc.gui.hud.isHidden() || globalReports.isEmpty()) return;
+        double yaw = mc.gameRenderer.mainCamera().yRot();
+        if (!Double.isFinite(yaw)) return;
+
+        var window = mc.getWindow();
+        double scale = window.calculateScale(1, false);
+        double width = window.getWidth() / scale;
+        double height = window.getHeight() / scale;
+        double guiScale = window.getGuiScale() / scale;
+        globalLabelLayout.clear();
+        WorldMarkerHudSpace.reserve(globalLabelLayout, graphics);
+        long now = System.nanoTime();
+        int row = 0;
+        for (GlobalEventReports.Report report : globalReports.newestFirst()) {
+            if (row == 3) break;
+            double y = Math.min(height - 42 * guiScale, (65 + row * 17) * guiScale);
+            if (y <= 0) break;
+            globalLabelPosition.set(width / 4, y, 0);
+            WorldMarkerLabel.drawScreenCondensed(graphics, globalLabelPosition,
+                GlobalEventReports.describe(report, yaw, now), color.get(), globalLabelLayout);
+            row++;
+        }
     }
 
     private boolean prepareLocatorView() {
@@ -816,6 +1006,7 @@ public class ServerSignals extends Module {
     public String getInfoString() {
         int count = 0;
         for (ServerSignalBuffer signalBuffer : buffers) count += signalBuffer.signals().size();
+        count += globalReports.size();
         return Integer.toString(count);
     }
 

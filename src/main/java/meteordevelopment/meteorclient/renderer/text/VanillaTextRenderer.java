@@ -12,9 +12,11 @@ import org.joml.Matrix3x2fStack;
 import static meteordevelopment.meteorclient.MeteorClient.mc;
 
 public class VanillaTextRenderer implements TextRenderer {
-    public static final VanillaTextRenderer INSTANCE = new VanillaTextRenderer();
+    public static final VanillaTextRenderer INSTANCE = new VanillaTextRenderer(2);
+    public static final VanillaTextRenderer COMPACT_GUI = new VanillaTextRenderer(1.25);
 
-    public double scale = 2;
+    private final double baseScale;
+    public double scale;
     //todo remove in 26.3 update
     public boolean scaleIndividually;
 
@@ -22,8 +24,9 @@ public class VanillaTextRenderer implements TextRenderer {
     private boolean building;
     private double alpha = 1;
 
-    private VanillaTextRenderer() {
-        // Use INSTANCE
+    private VanillaTextRenderer(double baseScale) {
+        this.baseScale = baseScale;
+        this.scale = baseScale;
     }
 
     @Override
@@ -49,7 +52,7 @@ public class VanillaTextRenderer implements TextRenderer {
         if (building) throw new RuntimeException("VanillaTextRenderer.begin() called twice");
 
         this.graphics = graphics;
-        this.scale = scale * 2;
+        this.scale = scale * baseScale;
         this.building = true;
     }
 
@@ -88,7 +91,7 @@ public class VanillaTextRenderer implements TextRenderer {
         if (!building) throw new RuntimeException("VanillaTextRenderer.end() called without calling begin()");
 
         this.graphics = null;
-        this.scale = 2;
+        this.scale = baseScale;
         this.building = false;
     }
 }

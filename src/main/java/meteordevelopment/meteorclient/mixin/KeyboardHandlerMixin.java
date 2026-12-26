@@ -47,8 +47,11 @@ public abstract class KeyboardHandlerMixin {
                 widgetScreen.keyRepeated(new KeyEvent(event.key(), event.keycode(), modifiers, event.repeat()));
             }
 
-            if (GuiKeyEvents.canUseKeys) {
+            // Releases must clear held keys even while a text box suppresses shortcuts.
+            if (GuiKeyEvents.canUseKeys || action == InputConstants.RELEASE)
                 Input.setKeyState(event.key(), action != InputConstants.RELEASE);
+
+            if (GuiKeyEvents.canUseKeys) {
                 if (MeteorClient.EVENT_BUS.post(KeyInputEvent.get(new KeyEvent(event.key(), event.keycode(), modifiers, event.repeat()), KeyAction.get(action))).isCancelled())
                     ci.cancel();
             }

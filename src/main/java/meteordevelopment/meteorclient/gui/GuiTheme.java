@@ -9,8 +9,6 @@ import meteordevelopment.meteorclient.gui.renderer.packer.GuiTexture;
 import meteordevelopment.meteorclient.gui.screens.ModuleScreen;
 import meteordevelopment.meteorclient.gui.screens.ModulesScreen;
 import meteordevelopment.meteorclient.gui.screens.NotebotSongsScreen;
-import meteordevelopment.meteorclient.gui.screens.ProxiesScreen;
-import meteordevelopment.meteorclient.gui.screens.accounts.AccountsScreen;
 import meteordevelopment.meteorclient.gui.tabs.TabScreen;
 import meteordevelopment.meteorclient.gui.utils.CharFilter;
 import meteordevelopment.meteorclient.gui.utils.SettingsWidgetFactory;
@@ -22,7 +20,6 @@ import meteordevelopment.meteorclient.gui.widgets.pressable.*;
 import meteordevelopment.meteorclient.renderer.Texture;
 import meteordevelopment.meteorclient.renderer.text.TextRenderer;
 import meteordevelopment.meteorclient.settings.Settings;
-import meteordevelopment.meteorclient.systems.accounts.Account;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.misc.ISerializable;
 import meteordevelopment.meteorclient.utils.misc.Keybind;
@@ -175,13 +172,17 @@ public abstract class GuiTheme implements ISerializable<GuiTheme> {
         return section(title, true);
     }
 
-    public abstract WAccount account(WidgetScreen screen, Account<?> account);
-
     public WWidget module(Module module) {
         return module(module, module.title);
     }
 
     public abstract WWidget module(Module module, String title);
+
+    public WWidget settingResult(Module module, String title, Runnable open) {
+        WButton result = button(title);
+        result.action = open;
+        return result;
+    }
 
     public abstract WQuad quad(Color color);
 
@@ -267,16 +268,14 @@ public abstract class GuiTheme implements ISerializable<GuiTheme> {
         return new ModuleScreen(this, module);
     }
 
-    public WidgetScreen accountsScreen() {
-        return new AccountsScreen(this);
+    public WidgetScreen moduleScreen(Module module, String settingsFilter) {
+        WidgetScreen screen = moduleScreen(module);
+        if (screen instanceof ModuleScreen standard) standard.setSettingsFilter(settingsFilter);
+        return screen;
     }
 
     public NotebotSongsScreen notebotSongs() {
         return new NotebotSongsScreen(this);
-    }
-
-    public WidgetScreen proxiesScreen() {
-        return new ProxiesScreen(this);
     }
 
     // Colors

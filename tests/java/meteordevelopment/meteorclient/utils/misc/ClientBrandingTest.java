@@ -8,19 +8,20 @@ import org.meteordev.starscript.value.ValueMap;
 public final class ClientBrandingTest {
     public static void main(String[] args) throws Exception {
         Starscript script = new Starscript();
-        ValueMap client = new ValueMap().set("name", "U").set("version", "26.4");
+        String displayName = "Pastagamer08";
+        ValueMap client = new ValueMap().set("name", displayName).set("version", "26.4");
         MeteorStarscript.registerClientAliases(script, client);
-        check(evaluate(script, "{u.name} {u.version}").equals("U 26.4"), "new U script alias");
-        check(evaluate(script, "{meteor.name} {meteor.version}").equals("U 26.4"), "existing Meteor script alias");
+        check(evaluate(script, "{u.name} {u.version}").equals(displayName + " 26.4"), "saved U script alias");
+        check(evaluate(script, "{meteor.name} {meteor.version}").equals(displayName + " 26.4"), "existing Meteor script alias");
         client.set("version", "next");
         check(evaluate(script, "{u.version} {meteor.version}").equals("next next"), "both aliases use the same map");
 
         Class<?> option = Class.forName("meteordevelopment.meteorclient.gui.tabs.builtin.GuiTab$ThemeOption");
-        var constructor = option.getDeclaredConstructor(String.class);
-        constructor.setAccessible(true);
-        Object builtIn = constructor.newInstance("Meteor");
-        Object addon = constructor.newInstance("Example Theme");
-        check(builtIn.toString().equals("Project U"), "built-in theme label");
+        var factory = option.getDeclaredMethod("of", String.class, String.class);
+        factory.setAccessible(true);
+        Object builtIn = factory.invoke(null, "Meteor", displayName);
+        Object addon = factory.invoke(null, "Example Theme", displayName);
+        check(builtIn.toString().equals(displayName), "built-in theme uses the client display name");
         check(addon.toString().equals("Example Theme"), "addon theme label");
         var name = option.getDeclaredMethod("name");
         name.setAccessible(true);

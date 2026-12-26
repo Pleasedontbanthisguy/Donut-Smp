@@ -8,6 +8,7 @@ import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
+import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.world.entity.player.Player;
@@ -19,6 +20,7 @@ public class SkeletonESP extends Module {
         .description("Include tracked invisible players.").defaultValue(true).build());
     private final Setting<SettingColor> color = general.add(new ColorSetting.Builder().name("color")
         .description("Skeleton line color.").defaultValue(new SettingColor(255, 255, 255, 220)).build());
+    private final PlayerSkeletonGeometry geometry = new PlayerSkeletonGeometry();
 
     public SkeletonESP() { super(Categories.Render, "skeleton-esp", "Draws an approximate walking skeleton for tracked players."); }
 
@@ -27,25 +29,38 @@ public class SkeletonESP extends Module {
         if (mc.level == null) return;
         for (Player player : mc.level.players()) {
             if (player == mc.player || player.isRemoved() || (!invisible.get() && player.isInvisible()) || player.isVisuallySwimming()) continue;
-            double x = player.xo + (player.getX() - player.xo) * event.tickDelta;
-            double y = player.yo + (player.getY() - player.yo) * event.tickDelta;
-            double z = player.zo + (player.getZ() - player.zo) * event.tickDelta;
-            double height = player.getBoundingBox().getYsize();
-            double yaw = Math.toRadians(player.getPreciseBodyRotation(event.tickDelta));
-            double sideX = Math.cos(yaw), sideZ = Math.sin(yaw);
-            double forwardX = -Math.sin(yaw), forwardZ = Math.cos(yaw);
-            double hipY = y + height * 0.5, shoulderY = y + height * 0.78, headY = y + height * 0.96;
-            double swing = Math.sin(player.walkAnimation.position(event.tickDelta) * 0.6662) * Math.min(0.35, player.walkAnimation.speed(event.tickDelta) * 0.35);
-            event.renderer.line(x, hipY, z, x, shoulderY, z, color.get());
-            event.renderer.line(x, shoulderY, z, x, headY, z, color.get());
-            event.renderer.line(x - sideX * 0.22, shoulderY, z - sideZ * 0.22, x + sideX * 0.22, shoulderY, z + sideZ * 0.22, color.get());
-            event.renderer.line(x - sideX * 0.12, hipY, z - sideZ * 0.12, x + sideX * 0.12, hipY, z + sideZ * 0.12, color.get());
-            for (int side : new int[] {-1, 1}) {
-                double armX = x + sideX * side * 0.22, armZ = z + sideZ * side * 0.22;
-                double legX = x + sideX * side * 0.12, legZ = z + sideZ * side * 0.12;
-                event.renderer.line(armX, shoulderY, armZ, armX + forwardX * swing * side, y + height * 0.48, armZ + forwardZ * swing * side, color.get());
-                event.renderer.line(legX, hipY, legZ, legX - forwardX * swing * side, y, legZ - forwardZ * swing * side, color.get());
+            drawPlayer(event, player, color.get(), geometry, false, 1);
+        }
+    }
+
+    static void drawPlayer(Render3DEvent event, Player player, Color color, PlayerSkeletonGeometry geometry, boolean joints, double motionScale) {
+        if (player.isVisuallySwimming() || color.a == 0) return;
+        double x = player.xo + (player.getX() - player.xo) * event.tickDelta;
+        double y = player.yo + (player.getY() - player.yo) * event.tickDelta;
+        double z = player.zo + (player.getZ() - player.zo) * event.tickDelta;
+        double height = player.getBoundingBox().getYsize();
+        if (!geometry.set(x, y, z, height, player.getPreciseBodyRotation(event.tickDelta),
+            player.walkAnimation.position(event.tickDelta), player.walkAnimation.speed(event.tickDelta), motionScale)) return;
+        line(event, geometry.pelvis, geometry.chest, color);
+        line(event, geometry.chest, geometry.head, color);
+        line(event, geometry.shoulders[0], geometry.shoulders[1], color);
+        line(event, geometry.hips[0], geometry.hips[1], color);
+        for (int i = 0; i < 2; i++) {
+            line(event, geometry.shoulders[i], geometry.hands[i], color);
+            line(event, geometry.hips[i], geometry.feet[i], color);
+            if (joints) {
+                joint(event, geometry.shoulders[i], height * 0.025, color);
+                joint(event, geometry.hips[i], height * 0.025, color);
             }
         }
+    }
+
+    private static void line(Render3DEvent event, PlayerSkeletonGeometry.Point from, PlayerSkeletonGeometry.Point to, Color color) {
+        event.renderer.line(from.x, from.y, from.z, to.x, to.y, to.z, color);
+    }
+
+    private static void joint(Render3DEvent event, PlayerSkeletonGeometry.Point p, double radius, Color color) {
+        event.renderer.line(p.x - radius, p.y, p.z, p.x + radius, p.y, p.z, color);
+        event.renderer.line(p.x, p.y, p.z - radius, p.x, p.y, p.z + radius, color);
     }
 }

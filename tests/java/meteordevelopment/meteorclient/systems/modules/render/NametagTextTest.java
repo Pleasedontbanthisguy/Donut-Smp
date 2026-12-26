@@ -12,6 +12,11 @@ public final class NametagTextTest {
         check(NametagText.shorten("abcde", 3).equals("abc"), "very small limit");
         check(NametagText.shorten("A😀BCDE", 5).equals("A😀..."), "supplementary character split");
         check(NametagText.shorten("abcd", 4).equals("abcd"), "exact boundary");
+        check(NametagText.showSelf(false, false, false), "third person shows self");
+        check(!NametagText.showSelf(false, true, false), "first person hides self");
+        check(NametagText.showSelf(false, true, true), "freecam may show self");
+        check(!NametagText.showSelf(true, false, false), "ignore self wins");
+        check(!NametagText.showSelf(true, true, true), "ignore self wins in freecam");
     }
     private static void check(boolean condition, String message) { if (!condition) throw new AssertionError(message); }
 }

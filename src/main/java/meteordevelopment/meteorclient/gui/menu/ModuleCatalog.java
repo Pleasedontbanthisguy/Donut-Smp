@@ -5,13 +5,17 @@
 
 package meteordevelopment.meteorclient.gui.menu;
 
+import meteordevelopment.meteorclient.systems.modules.ModuleSearch;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /** Search and pagination independent of the client and its widgets. */
 public final class ModuleCatalog {
+    private static final int MAX_QUERY_LENGTH = 128;
     private static final Comparator<Document> ALPHABETICAL = Comparator.comparing((Document doc) -> doc.title)
         .thenComparing(doc -> doc.key);
     private final List<Document> documents;
@@ -21,13 +25,24 @@ public final class ModuleCatalog {
     }
 
     public List<Hit> search(String query, String category, Status status, Order order) {
+        return search(query, category, status, order, Set.of());
+    }
+
+    public List<Hit> search(String query, String category, Status status, Order order, Set<String> settingSuggestions) {
+        if (query.length() > MAX_QUERY_LENGTH) return List.of();
         String normalized = normalize(query);
+        if (normalized.isEmpty() && !query.isBlank()) return List.of();
         String[] words = normalized.isEmpty() ? new String[0] : normalized.split(" ");
+        ModuleSearch suggestions = words.length == 0 ? null : new ModuleSearch(query);
         List<Hit> matches = new ArrayList<>();
         for (Document doc : documents) {
             if ((category != null && !doc.category.equals(category)) || !status.matches(doc)) continue;
 
             int score = score(doc, normalized, words);
+            // Suggestions rank below every literal match, and use the same typo
+            // budget as the Classic module search.
+            if (score < 0 && suggestions != null && (suggestions.score(doc.title) != ModuleSearch.NO_MATCH
+                || suggestions.score(doc.aliases) != ModuleSearch.NO_MATCH || settingSuggestions.contains(doc.key))) score = 1;
             if (score >= 0) matches.add(new Hit(doc, score));
         }
         Comparator<Hit> byName = Comparator.comparing(Hit::document, ALPHABETICAL);
@@ -64,6 +79,26 @@ public final class ModuleCatalog {
         return new Page<>(List.copyOf(entries.subList(first, stop)), page, pages, first, total);
     }
 
+    /** Labels a page of category-ordered search hits without counting headings as results. */
+    public static List<CategorySection> categorySections(List<Hit> hits, Page<Hit> page) {
+        if (page.entries().isEmpty()) return List.of();
+
+        List<CategorySection> sections = new ArrayList<>();
+        int pageEnd = page.first() + page.entries().size();
+        for (int start = 0; start < pageEnd;) {
+            String category = hits.get(start).document().category;
+            int end = start + 1;
+            while (end < hits.size() && hits.get(end).document().category.equals(category)) end++;
+
+            if (end > page.first()) {
+                int firstVisible = Math.max(start, page.first());
+                sections.add(new CategorySection(category, firstVisible - page.first(), end - start, firstVisible > start));
+            }
+            start = end;
+        }
+        return List.copyOf(sections);
+    }
+
     private static String normalize(String text) {
         return text.toLowerCase(Locale.ROOT).replace('-', ' ').replace('_', ' ').strip().replaceAll("\\s+", " ");
     }
@@ -85,7 +120,16 @@ public final class ModuleCatalog {
     }
 
     public enum Order {
-        Relevance, Name, Category
+        Relevance, Name, Category;
+
+        @Override
+        public String toString() {
+            return switch (this) {
+                case Relevance -> "Relevance";
+                case Name -> "By name";
+                case Category -> "By category";
+            };
+        }
     }
 
     public static final class Document {
@@ -117,9 +161,17 @@ public final class ModuleCatalog {
             this.favorite = favorite;
             return changed;
         }
+
+        public boolean updateMembership(Status filter, boolean enabled, boolean favorite) {
+            boolean wasVisible = filter.matches(this);
+            updateState(enabled, favorite);
+            return wasVisible != filter.matches(this);
+        }
     }
 
     public record Hit(Document document, int score) {}
 
     public record Page<T>(List<T> entries, int index, int pages, int first, int total) {}
+
+    public record CategorySection(String name, int row, int count, boolean continued) {}
 }

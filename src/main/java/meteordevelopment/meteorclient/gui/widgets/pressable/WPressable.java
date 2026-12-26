@@ -49,7 +49,7 @@ public abstract class WPressable extends WWidget {
         return false;
     }
 
-    private boolean containsVisiblePoint(double x, double y) {
+    protected final boolean containsVisiblePoint(double x, double y) {
         if (!isOver(x, y)) return false;
         for (WWidget widget = parent; widget != null; widget = widget.parent) {
             if (widget instanceof WView && !widget.isOver(x, y)) return false;

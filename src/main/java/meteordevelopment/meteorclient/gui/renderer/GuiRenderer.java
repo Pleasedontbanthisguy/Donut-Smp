@@ -10,6 +10,7 @@ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import meteordevelopment.meteorclient.MeteorClient;
 import meteordevelopment.meteorclient.gui.GuiTheme;
 import meteordevelopment.meteorclient.gui.renderer.operations.TextOperation;
+import meteordevelopment.meteorclient.renderer.text.TextRenderer;
 import meteordevelopment.meteorclient.gui.renderer.packer.GuiTexture;
 import meteordevelopment.meteorclient.gui.renderer.packer.TexturePacker;
 import meteordevelopment.meteorclient.gui.widgets.WWidget;
@@ -59,6 +60,9 @@ public class GuiRenderer {
     public WWidget tooltipWidget;
     private double tooltipAnimProgress;
     private int tooltipWindowWidth = -1;
+    private GuiTheme tooltipTheme;
+    private TextRenderer tooltipTextRenderer;
+    private double tooltipScale = Double.NaN;
 
     private GuiGraphicsExtractor graphics;
 
@@ -180,12 +184,16 @@ public class GuiRenderer {
         boolean toReturn = false;
 
         if (tooltipAnimProgress > 0) {
-            if (tooltip != null && (!tooltip.equals(lastTooltip) || tooltipWindowWidth != getWindowWidth())) {
+            if (tooltip != null && (!tooltip.equals(lastTooltip) || tooltipWindowWidth != getWindowWidth()
+                || tooltipTheme != theme || tooltipTextRenderer != theme.textRenderer() || Double.compare(tooltipScale, theme.scale(1)) != 0)) {
                 tooltipWidget = theme.tooltip(tooltip);
                 tooltipWidget.init();
                 tooltipWidget.calculateSize();
                 tooltipWidget.calculateWidgetPositions();
                 tooltipWindowWidth = getWindowWidth();
+                tooltipTheme = theme;
+                tooltipTextRenderer = theme.textRenderer();
+                tooltipScale = theme.scale(1);
             }
 
             double tooltipX = Math.clamp(mouseX + 12, 0, Math.max(0, getWindowWidth() - tooltipWidget.width));

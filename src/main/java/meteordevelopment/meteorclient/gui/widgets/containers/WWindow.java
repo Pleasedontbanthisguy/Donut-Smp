@@ -21,6 +21,8 @@ import static meteordevelopment.meteorclient.utils.Utils.getWindowWidth;
 public abstract class WWindow extends WVerticalList {
     public double padding = 8;
     public boolean compactHeader;
+    public boolean centerCompactTitle;
+    public double minY;
     public Consumer<WContainer> beforeHeaderInit;
     public String id;
 
@@ -116,7 +118,8 @@ public abstract class WWindow extends WVerticalList {
     }
 
     private double clampY(double value) {
-        return Math.clamp(value, 0, Math.max(0, getWindowHeight() - header.height));
+        double max = Math.max(0, getWindowHeight() - header.height);
+        return Math.clamp(value, Math.clamp(minY, 0, max), max);
     }
 
     @Override
@@ -169,10 +172,14 @@ public abstract class WWindow extends WVerticalList {
             }
 
             Cell<?> titleCell = add(theme.label(title, !compactHeader)).expandCellX().centerY().pad(compactHeader ? 2 : 4);
-            if (!compactHeader) titleCell.center();
+            if (!compactHeader || centerCompactTitle) titleCell.center();
 
-            triangle = add(theme.triangle()).pad(compactHeader ? 2 : 4).right().centerY().widget();
+            triangle = add(createToggle()).pad(compactHeader ? 2 : 4).right().centerY().widget();
             triangle.action = () -> setExpanded(!expanded);
+        }
+
+        protected WTriangle createToggle() {
+            return theme.triangle();
         }
 
         private void createList() {

@@ -5,9 +5,11 @@
 
 package meteordevelopment.meteorclient.mixin;
 
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.llamalad7.mixinextras.sugar.ref.LocalIntRef;
 import meteordevelopment.meteorclient.systems.modules.Modules;
+import meteordevelopment.meteorclient.systems.modules.player.LocalAppearance;
 import meteordevelopment.meteorclient.systems.modules.render.BetterTab;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
@@ -19,7 +21,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.*;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.List;
 
@@ -35,11 +36,13 @@ public abstract class PlayerTabOverlayMixin {
         return module.isActive() ? module.tabSize.get() : count;
     }
 
-    @Inject(method = "getNameForDisplay", at = @At("HEAD"), cancellable = true)
-    public void getNameForDisplay(PlayerInfo info, CallbackInfoReturnable<Component> cir) {
+    @ModifyReturnValue(method = "getNameForDisplay", at = @At("RETURN"))
+    private Component previewNameForDisplay(Component original, PlayerInfo info) {
         BetterTab betterTab = Modules.get().get(BetterTab.class);
+        Component name = betterTab.isActive() ? betterTab.getPlayerName(info) : original;
 
-        if (betterTab.isActive()) cir.setReturnValue(betterTab.getPlayerName(info));
+        LocalAppearance appearance = LocalAppearance.get();
+        return appearance == null ? name : appearance.previewName(info.getProfile().id(), info.getProfile().name(), name);
     }
 
     @ModifyArg(method = "extractContents", at = @At(value = "INVOKE", target = "Ljava/lang/Math;min(II)I"), index = 0)

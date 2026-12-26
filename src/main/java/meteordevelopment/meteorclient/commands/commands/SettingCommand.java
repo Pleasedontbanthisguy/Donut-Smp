@@ -76,10 +76,12 @@ public class SettingCommand extends Command {
                                 String value = SettingValueArgumentType.get(context);
 
                                 if (setting.parse(value)) {
-                                    ChatUtils.infoPrefix("Config", "Setting (highlight)%s(default) changed to (highlight)%s(default).", setting.title, value);
+                                    ChatUtils.infoPrefix("Config", "Setting (highlight)%s(default) changed to (highlight)%s(default).", setting.title, setting.get());
+                                    return SINGLE_SUCCESS;
                                 }
 
-                                return SINGLE_SUCCESS;
+                                ChatUtils.errorPrefix("Config", "Invalid value for (highlight)%s(default).", setting.title);
+                                return 0;
                             }).suggests((context, suggestionsBuilder) ->
                                 SettingValueArgumentType.listSuggestions(context, suggestionsBuilder, Config.get().settings)
                             )
@@ -122,10 +124,12 @@ public class SettingCommand extends Command {
                                     String value = SettingValueArgumentType.get(context);
 
                                     if (setting.parse(value)) {
-                                        ModuleArgumentType.get(context).info("Setting (highlight)%s(default) changed to (highlight)%s(default).", setting.title, value);
+                                        ModuleArgumentType.get(context).info("Setting (highlight)%s(default) changed to (highlight)%s(default).", setting.title, setting.get());
+                                        return SINGLE_SUCCESS;
                                     }
 
-                                    return SINGLE_SUCCESS;
+                                    ModuleArgumentType.get(context).error("Invalid value for (highlight)%s(default).", setting.title);
+                                    return 0;
                                 })
                         )
                 )

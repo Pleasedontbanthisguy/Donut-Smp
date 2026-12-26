@@ -1,9 +1,9 @@
 [versions]
 # Fabric (https://fabricmc.net/develop)
 jdk = "25"
-minecraft = "26.4"
+minecraft = "26.4.1"
 fabric-loader = "0.20.1"
-fabric-api = "0.169.4+26.4"
+fabric-api = "0.169.4+26.4.1"
 
 # Plugins
 # Loom (https://github.com/FabricMC/fabric-loom)
@@ -17,24 +17,18 @@ baritone = "26.1-SNAPSHOT"
 # Sodium (https://github.com/CaffeineMC/sodium-fabric)
 sodium = "mc26.4-0.9.4-fabric"
 # Lithium (https://github.com/CaffeineMC/lithium-fabric)
-lithium = "mc26.4-0.27.0-fabric"
+lithium = "mc26.4-0.27.1-fabric"
 # Iris (https://github.com/IrisShaders/Iris)
-iris = "1.12.4+26.4-fabric"
+iris = "1.12.5+26.4.1-fabric"
 # ModMenu (https://github.com/TerraformersMC/ModMenu)
-modmenu = "22.0.0-rc.1"
+modmenu = "22.0.0-rc.2"
 # Orbit (https://github.com/MeteorDevelopment/orbit)
 orbit = "0.2.4"
 # Starscript (https://github.com/MeteorDevelopment/starscript)
 starscript = "0.2.5"
 # Reflections (https://github.com/ronmamo/reflections)
 reflections = "0.10.2"
-# Netty (https://github.com/netty/netty)
-netty = "4.2.16.Final"
 httpclient = "5.6.6"
-# WaybackAuthLib (https://github.com/florianreuth/WaybackAuthLib)
-waybackauthlib = "1.1.0"
-# MinecraftAuth (https://github.com/RaphiMC/MinecraftAuth)
-minecraftauth = "5.0.2"
 
 # Libraries
 # Error Prone (https://github.com/google/error-prone)
@@ -59,10 +53,6 @@ orbit = { module = "meteordevelopment:orbit", version.ref = "orbit" }
 starscript = { module = "org.meteordev:starscript", version.ref = "starscript" }
 reflections = { module = "org.reflections:reflections", version.ref = "reflections" }
 httpclient = { module = "org.apache.httpcomponents.client5:httpclient5", version.ref = "httpclient" }
-netty-handler-proxy = { module = "io.netty:netty-handler-proxy", version.ref = "netty" }
-netty-codec-socks = { module = "io.netty:netty-codec-socks", version.ref = "netty" }
-waybackauthlib = { module = "de.florianreuth:waybackauthlib", version.ref = "waybackauthlib" }
-minecraft-auth = { module = "net.raphimc:MinecraftAuth", version.ref = "minecraftauth" }
 errorprone-core = { module = "com.google.errorprone:error_prone_core", version.ref = "errorprone" }
 nullaway = { module = "com.uber.nullaway:nullaway", version.ref = "nullaway" }
 

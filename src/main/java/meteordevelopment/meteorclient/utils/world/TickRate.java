@@ -7,12 +7,17 @@ package meteordevelopment.meteorclient.utils.world;
 
 import meteordevelopment.meteorclient.MeteorClient;
 import meteordevelopment.meteorclient.events.game.GameJoinedEvent;
+import meteordevelopment.meteorclient.events.game.GameLeftEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
+import meteordevelopment.meteorclient.utils.PreInit;
 import meteordevelopment.meteorclient.utils.Utils;
 import meteordevelopment.orbit.EventHandler;
+import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.game.ClientboundSetTimePacket;
 
-import java.util.Arrays;
+import java.util.OptionalDouble;
+
+import static meteordevelopment.meteorclient.MeteorClient.mc;
 
 /**
  * Copied from <a href="https://github.com/S-B99/kamiblue/blob/feature/master/src/main/java/me/zeroeightsix/kami/util/LagCompensator.java">KAMI Blue</a>
@@ -20,51 +25,45 @@ import java.util.Arrays;
 public class TickRate {
     public static TickRate INSTANCE = new TickRate();
 
-    private final float[] tickRates = new float[20];
-    private int nextIndex = 0;
-    private long timeLastTimeUpdate = -1;
-    private long timeGameJoined;
+    private final ServerTickSamples samples = new ServerTickSamples();
+    private Connection connection;
 
-    private TickRate() {
-        MeteorClient.EVENT_BUS.subscribe(this);
+    private TickRate() {}
+
+    @PreInit
+    public static void init() {
+        MeteorClient.EVENT_BUS.subscribe(INSTANCE);
     }
 
     @EventHandler
-    private void onReceivePacket(PacketEvent.Receive event) {
-        if (event.packet instanceof ClientboundSetTimePacket) {
-            long now = System.currentTimeMillis();
-            float timeElapsed = (now - timeLastTimeUpdate) / 1000.0F;
-            tickRates[nextIndex] = Math.clamp(20.0f / timeElapsed, 0.0f, 20.0f);
-            nextIndex = (nextIndex + 1) % tickRates.length;
-            timeLastTimeUpdate = now;
+    private synchronized void onReceivePacket(PacketEvent.Receive event) {
+        if (connection != null && connection == event.connection && event.packet instanceof ClientboundSetTimePacket time) {
+            samples.receive(time.gameTime(), System.nanoTime());
         }
     }
 
     @EventHandler
-    private void onGameJoined(GameJoinedEvent event) {
-        Arrays.fill(tickRates, 0);
-        nextIndex = 0;
-        timeGameJoined = timeLastTimeUpdate = System.currentTimeMillis();
+    private synchronized void onGameJoined(GameJoinedEvent event) {
+        var listener = mc.getConnection();
+        connection = listener == null ? null : listener.getConnection();
+        samples.start(System.nanoTime());
     }
 
-    public float getTickRate() {
-        if (!Utils.canUpdate()) return 0;
-        if (System.currentTimeMillis() - timeGameJoined < 4000) return 20;
-
-        int numTicks = 0;
-        float sumTickRates = 0.0f;
-        for (float tickRate : tickRates) {
-            if (tickRate > 0) {
-                sumTickRates += tickRate;
-                numTicks++;
-            }
-        }
-        return sumTickRates / numTicks;
+    @EventHandler
+    private synchronized void onGameLeft(GameLeftEvent event) {
+        connection = null;
+        samples.stop();
     }
 
-    public float getTimeSinceLastTick() {
-        long now = System.currentTimeMillis();
-        if (now - timeGameJoined < 4000) return 0;
-        return (now - timeLastTimeUpdate) / 1000f;
+    public synchronized float getTickRate() {
+        return Utils.canUpdate() ? samples.rate() : 0;
+    }
+
+    public synchronized OptionalDouble getObservedTickRate() {
+        return connection != null && samples.hasEstimate() ? OptionalDouble.of(samples.rate()) : OptionalDouble.empty();
+    }
+
+    public synchronized float getTimeSinceLastTick() {
+        return samples.secondsSinceUpdate(System.nanoTime());
     }
 }

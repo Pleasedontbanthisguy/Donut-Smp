@@ -10,7 +10,9 @@ import meteordevelopment.meteorclient.gui.renderer.GuiRenderer;
 import meteordevelopment.meteorclient.gui.tabs.TabScreen;
 import meteordevelopment.meteorclient.gui.tabs.Tabs;
 import meteordevelopment.meteorclient.gui.themes.meteor.MeteorGuiTheme;
+import meteordevelopment.meteorclient.gui.themes.meteor.widgets.WMeteorModule;
 import meteordevelopment.meteorclient.gui.widgets.WLabel;
+import meteordevelopment.meteorclient.gui.widgets.WWidget;
 import meteordevelopment.meteorclient.gui.widgets.containers.WHorizontalList;
 import meteordevelopment.meteorclient.gui.widgets.containers.WVerticalList;
 import meteordevelopment.meteorclient.gui.widgets.containers.WView;
@@ -18,7 +20,7 @@ import meteordevelopment.meteorclient.gui.widgets.input.WDropdown;
 import meteordevelopment.meteorclient.gui.widgets.input.WTextBox;
 import meteordevelopment.meteorclient.gui.widgets.pressable.WButton;
 import meteordevelopment.meteorclient.gui.widgets.pressable.WFavorite;
-import meteordevelopment.meteorclient.gui.widgets.pressable.WPressable;
+import meteordevelopment.meteorclient.pathing.BaritoneUtils;
 import meteordevelopment.meteorclient.systems.config.Config;
 import meteordevelopment.meteorclient.systems.modules.Category;
 import meteordevelopment.meteorclient.systems.modules.Module;
@@ -33,6 +35,8 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.StringJoiner;
 
 import static com.mojang.blaze3d.platform.InputConstants.*;
@@ -51,6 +55,7 @@ public final class ModuleWorkspaceScreen extends TabScreen {
     private WDropdown<ModuleCatalog.Order> order;
     private WView results;
     private WLabel tally;
+    private DirectoryHeading directory;
     private WButton previous, next;
     private int requestedPage;
     private ModuleCatalog.Page<ModuleCatalog.Hit> page;
@@ -63,11 +68,15 @@ public final class ModuleWorkspaceScreen extends TabScreen {
 
     @Override
     public void initWidgets() {
-        Workspace panel = add(new Workspace()).top().centerX().padTop(40).widget();
+        Workspace panel = add(new Workspace()).top().centerX().marginTop(40).widget();
         panel.spacing = 5;
 
         WHorizontalList masthead = panel.add(theme.horizontalList()).expandX().widget();
         masthead.add(theme.label("Module workspace", true)).expandCellX();
+        button(masthead, "Collections", () -> mc.gui.setScreen(new ModuleCollectionsScreen(theme)))
+            .tooltip = "Build and browse groups of modules.";
+        button(masthead, "Shortcuts", () -> mc.gui.setScreen(new ModuleShortcutsScreen(theme)))
+            .tooltip = "Find module binds and check for shared keys.";
         button(masthead, "Classic", () -> {
             skin.classicPanels.set(true);
             tab.openScreen(theme);
@@ -76,7 +85,7 @@ public final class ModuleWorkspaceScreen extends TabScreen {
         WHorizontalList query = panel.add(theme.horizontalList()).expandX().widget();
         search = query.add(theme.textBox("", "Search modules or settings…")).expandX().widget();
         search.action = this::resetPage;
-        button(query, "Clear", this::clearFilters);
+        button(query, "Reset filters", this::clearFilters);
 
         WHorizontalList filters = panel.add(theme.horizontalList()).expandX().widget();
         var categories = new ArrayList<CategoryChoice>();
@@ -87,12 +96,13 @@ public final class ModuleWorkspaceScreen extends TabScreen {
         order = filters.add(theme.dropdown(ModuleCatalog.Order.Relevance)).expandX().widget();
         category.action = status.action = order.action = this::resetPage;
 
+        directory = panel.add(new DirectoryHeading(false)).expandX().widget();
         results = panel.add(theme.view()).expandX().widget();
         results.spacing = 2;
         results.hasScrollBar = true;
         WHorizontalList footer = panel.add(theme.horizontalList()).expandX().widget();
         tally = footer.add(theme.label("")).expandCellX().widget();
-        previous = button(footer, "Prev", () -> turnPage(-1));
+        previous = button(footer, "Previous", () -> turnPage(-1));
         next = button(footer, "Next", () -> turnPage(1));
         rebuildCatalog();
         updateResults();
@@ -123,7 +133,7 @@ public final class ModuleWorkspaceScreen extends TabScreen {
                 for (var setting : group) settings.add(setting.name).add(setting.title);
             }
             var doc = new ModuleCatalog.Document(module.name, module.category.name, module.title,
-                String.join(" ", module.aliases), settings.toString(), module.description);
+                Config.get().moduleAliases.get() ? String.join(" ", module.aliases) : "", settings.toString(), module.description);
             doc.updateState(module.isActive(), module.favorite);
             modules.put(doc, module);
             documents.add(doc);
@@ -158,11 +168,13 @@ public final class ModuleWorkspaceScreen extends TabScreen {
 
     @Override
     protected void onRenderBefore(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
-        // Check external changes (keybinds, profiles, or the settings screen) before drawing.
-        for (var entry : modules.entrySet()) {
-            Module module = entry.getValue();
-            if (entry.getKey().updateState(module.isActive(), module.favorite)
-                && status.get() != ModuleCatalog.Status.All) refresh = true;
+        // Row visuals read state directly. Only a membership change can invalidate filtered results.
+        ModuleCatalog.Status filter = status.get();
+        if (filter != ModuleCatalog.Status.All) {
+            for (var entry : modules.entrySet()) {
+                Module module = entry.getValue();
+                if (entry.getKey().updateMembership(filter, module.isActive(), module.favorite)) refresh = true;
+            }
         }
         if (refresh) updateResults();
     }
@@ -174,40 +186,72 @@ public final class ModuleWorkspaceScreen extends TabScreen {
 
         Category selected = category.get().value();
         String query = search.get();
-        var hits = catalog.search(query, selected == null ? null : selected.name, status.get(), order.get());
-        if (!query.isBlank() && hits.size() > Config.get().moduleSearchCount.get()) {
-            hits = hits.subList(0, Config.get().moduleSearchCount.get());
+        Map<Module, Modules.SettingResult> settingMatches = new IdentityHashMap<>();
+        Set<String> settingSuggestions = new HashSet<>();
+        if (!query.isBlank()) {
+            for (var match : Modules.get().searchSettingResults(query)) {
+                settingMatches.put(match.module(), match);
+                settingSuggestions.add(match.module().name);
+            }
         }
+        var hits = catalog.search(query, selected == null ? null : selected.name, status.get(), order.get(), settingSuggestions);
         page = ModuleCatalog.page(hits, requestedPage, BROWSE_PAGE_SIZE);
         requestedPage = page.index();
+        String scope = selected == null ? "All categories" : selected.name;
+        if (status.get() != ModuleCatalog.Status.All) scope += " / " + status.get();
+        String count = moduleCount(hits.size());
+        directory.set(query.isBlank() ? "Module directory" : "Search results", scope + "  /  " + count, count);
         results.clear();
         if (page.entries().isEmpty()) {
             results.add(theme.label("No matching modules")).pad(8);
-            var hint = results.add(theme.label("Try different filters or clear the search.")).padHorizontal(8).widget();
+            String requested = query.strip().replace('-', ' ').replace('_', ' ');
+            boolean missingPathing = !BaritoneUtils.IS_AVAILABLE
+                && (requested.equalsIgnoreCase("excavator") || requested.equalsIgnoreCase("infinity miner"));
+            var hint = results.add(theme.label(missingPathing
+                ? "This module needs Baritone and is not loaded."
+                : "Try different filters or clear the search.")).padHorizontal(8).widget();
             hint.color(theme.textSecondaryColor());
         }
-        for (var hit : page.entries()) addResult(modules.get(hit.document()));
-        int start = page.total() == 0 ? 0 : page.first() + 1;
-        tally.set(start + "-" + (page.first() + page.entries().size()) + " / " + page.total());
+        List<ModuleCatalog.CategorySection> sections = order.get() == ModuleCatalog.Order.Category && selected == null
+            ? ModuleCatalog.categorySections(hits, page) : List.of();
+        int nextSection = 0;
+        for (int index = 0; index < page.entries().size(); index++) {
+            if (nextSection < sections.size() && sections.get(nextSection).row() == index) {
+                var section = sections.get(nextSection++);
+                var heading = results.add(new DirectoryHeading(true)).expandX().widget();
+                String total = moduleCount(section.count());
+                heading.set(section.name(), section.continued() ? total + "  /  continued" : total, total);
+            }
+            Module module = modules.get(page.entries().get(index).document());
+            addResult(module, settingMatches.get(module));
+        }
+        tally.set(hits.isEmpty() ? "0 results"
+            : (page.first() + 1) + "-" + (page.first() + page.entries().size()) + " / " + page.total());
         previous.visible = page.index() > 0;
         next.visible = page.index() + 1 < page.pages();
     }
 
-    private void addResult(Module module) {
+    private static String moduleCount(int count) {
+        return count + (count == 1 ? " module" : " modules");
+    }
+
+    private void addResult(Module module, Modules.SettingResult match) {
         WHorizontalList row = results.add(theme.horizontalList()).expandX().widget();
         row.spacing = 2;
 
         if (theme.categoryIcons()) row.add(theme.item(module.category.icon.get())).padHorizontal(2);
-        row.add(new ModuleRow(module)).expandX();
+        row.add(WMeteorModule.workspace(module)).expandX();
 
         WFavorite favorite = row.add(theme.favorite(module.favorite)).widget();
         favorite.tooltip = "Toggle favorite";
-        favorite.action = () -> {
-            module.favorite = favorite.checked;
-            refresh = true;
-        };
+        favorite.action = () -> module.favorite = favorite.checked;
 
         button(row, "Settings", () -> openSettings(module)).tooltip = module.title + " settings";
+
+        if (match != null) {
+            results.add(WMeteorModule.workspaceSetting(module, "Setting: " + match.setting().title, () ->
+                mc.gui.setScreen(theme.moduleScreen(module, match.setting().title)))).expandX();
+        }
     }
 
     @Override
@@ -215,8 +259,7 @@ public final class ModuleWorkspaceScreen extends TabScreen {
         if (locked) return false;
         int shortcut = SystemUtils.IS_OS_MAC ? MOD_SUPER : MOD_CONTROL;
         if (key.key() == KEY_F && (key.modifiers() & shortcut) != 0) {
-            search.setFocused(true);
-            search.setCursorMax();
+            focusTextBox(search);
             return true;
         }
         return super.keyPressed(key);
@@ -245,6 +288,61 @@ public final class ModuleWorkspaceScreen extends TabScreen {
         }
     }
 
+    private final class DirectoryHeading extends WWidget {
+        private final boolean section;
+        private final Color surface = new Color();
+        private final Color trim = new Color();
+        private String title = "";
+        private String context = "";
+        private String compactContext = "";
+
+        private DirectoryHeading(boolean section) {
+            this.section = section;
+        }
+
+        private void set(String title, String context, String compactContext) {
+            this.title = title;
+            this.context = context;
+            this.compactContext = compactContext;
+        }
+
+        @Override
+        protected void onCalculateSize() {
+            width = theme.scale(90);
+            height = theme.textHeight() + theme.scale(section ? 5 : 8);
+        }
+
+        @Override
+        protected void onRender(GuiRenderer renderer, double mouseX, double mouseY, double delta) {
+            Color base = skin.backgroundColor.get();
+            int lift = section ? 8 : 13;
+            surface.set(Math.min(255, base.r + lift), Math.min(255, base.g + lift),
+                Math.min(255, base.b + lift), base.a);
+            renderer.quad(this, surface);
+            Color accent = section ? skin.accentColor.get() : skin.favoriteColor.get();
+            trim.set(accent).a(accent.a * 3 / 4);
+            renderer.quad(x, y, Math.min(width, theme.scale(2)), height, trim);
+
+            double inset = theme.scale(8);
+            double available = width - 2 * inset;
+            if (available <= 0) return;
+            double titleWidth = theme.textWidth(title);
+            double contextWidth = theme.textWidth(context);
+            String detail = context;
+            if (titleWidth + inset + contextWidth > available) {
+                detail = compactContext;
+                contextWidth = theme.textWidth(detail);
+            }
+            double textY = y + (height - theme.textHeight()) / 2;
+            if (titleWidth + inset + contextWidth <= available) {
+                renderer.text(detail, x + width - inset - contextWidth, textY, skin.textSecondaryColor.get(), false);
+            }
+            if (titleWidth > available) renderer.scissorStart(x + inset, y, available, height);
+            renderer.text(title, x + inset, textY, skin.titleTextColor.get(), false);
+            if (titleWidth > available) renderer.scissorEnd();
+        }
+    }
+
     private final class Workspace extends WVerticalList {
         private final Color top = new Color();
         private final Color bottom = new Color();
@@ -265,53 +363,15 @@ public final class ModuleWorkspaceScreen extends TabScreen {
             var base = skin.backgroundColor.get();
             top.set(Math.min(255, base.r + 13), Math.min(255, base.g + 16), Math.min(255, base.b + 12), base.a);
             bottom.set(base.r * 4 / 5, base.g * 4 / 5, base.b * 4 / 5, base.a);
-            renderer.quad(x - inset, y - inset, width + 2 * inset, height + 2 * inset, top, top, bottom, bottom);
-            double rule = Math.max(1, theme.scale(1));
-            renderer.quad(x - inset, y - inset, width + 2 * inset, rule, skin.favoriteColor.get());
-        }
-    }
-
-    private final class ModuleRow extends WPressable {
-        private final Module module;
-
-        private ModuleRow(Module module) {
-            this.module = module;
-            tooltip = module.category.name + " · " + module.description;
-        }
-
-        @Override
-        protected void onCalculateSize() {
-            width = theme.scale(60);
-            height = theme.textHeight() + theme.scale(8);
-        }
-
-        @Override
-        protected void onPressed(int button) {
-            if (button == MOUSE_BUTTON_LEFT) module.toggle();
-            else if (button == MOUSE_BUTTON_RIGHT) openSettings(module);
-        }
-
-        @Override
-        protected void onRender(GuiRenderer renderer, double mouseX, double mouseY, double delta) {
-            var enabled = module.isActive();
-            var marker = enabled ? skin.favoriteColor.get() : skin.textSecondaryColor.get();
-            renderer.quad(this, enabled ? skin.accentColor.get() : skin.backgroundColor.get(pressed, mouseOver));
-            renderer.quad(x + theme.scale(4), y + height / 2 - theme.scale(2), theme.scale(4), theme.scale(4), marker);
-
-            double inset = theme.scale(13);
-            double space = width - inset - theme.scale(4);
-            String label = fit(module.title, space);
-            renderer.text(label, x + inset, y + (height - theme.textHeight()) / 2, skin.textColor.get(), false);
-        }
-
-        private String fit(String text, double space) {
-            if (theme.textWidth(text) <= space) return text;
-            if (theme.textWidth("…") > space) return "";
-            int length = text.length();
-            while (length > 0 && theme.textWidth(text, length, false) + theme.textWidth("…") > space) {
-                length = text.offsetByCodePoints(length, -1);
+            double frameX = x - inset, frameY = y - inset, frameWidth = width + 2 * inset, frameHeight = height + 2 * inset;
+            renderer.quad(frameX, frameY, frameWidth, frameHeight, top, top, bottom, bottom);
+            if (skin.usesTracingBoard()) {
+                skin.tracingBoardTrim.workspace(renderer, frameX, frameY, frameWidth, frameHeight,
+                    inset, theme.scale(1), skin.favoriteColor.get());
+                return;
             }
-            return text.substring(0, length) + "…";
+            double rule = Math.max(1, theme.scale(1));
+            renderer.quad(frameX, frameY, frameWidth, rule, skin.favoriteColor.get());
         }
     }
 }
