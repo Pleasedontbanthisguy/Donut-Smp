@@ -8,6 +8,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.entity.BlockEntityTypes;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
@@ -61,6 +62,28 @@ public final class StorageBlockStatesTest {
         history.in(connection, Level.OVERWORLD).add(pos);
         history.clear();
         check(!history.in(connection, Level.OVERWORLD).contains(pos), "clearing also resets the current session");
+        testOpenedReplacement();
+    }
+
+    private static void testOpenedReplacement() {
+        var history = new OpenedStorageHistory();
+        var connection = new Object();
+        var pos = new BlockPos(-1, 64, 16);
+        var chest = Blocks.CHEST.defaultBlockState();
+        history.in(connection, Level.OVERWORLD).add(pos);
+        history.in(connection, Level.NETHER).add(pos);
+        history.onBlockChanged(connection, Level.OVERWORLD, pos, chest, chest.setValue(ChestBlock.WATERLOGGED, true));
+        check(history.in(connection, Level.OVERWORLD).contains(pos), "a state change must not mark the same container unopened");
+        history.onBlockChanged(new Object(), Level.OVERWORLD, pos, chest, Blocks.AIR.defaultBlockState());
+        check(history.in(connection, Level.OVERWORLD).contains(pos), "an unrelated connection must not alter opened history");
+        history.onBlockChanged(connection, Level.OVERWORLD, pos, chest, Blocks.AIR.defaultBlockState());
+        check(!history.in(connection, Level.OVERWORLD).contains(pos), "removing a chest forgets its opened state");
+        check(history.in(connection, Level.NETHER).contains(pos), "a replacement affects only its dimension");
+        history.in(connection, Level.OVERWORLD).add(pos);
+        history.onBlockChanged(connection, Level.OVERWORLD, pos, chest, Blocks.BARREL.defaultBlockState());
+        check(!history.in(connection, Level.OVERWORLD).contains(pos), "replacing one storage type with another forgets its opened state");
+        history.onBlockChanged(null, Level.NETHER, pos, chest, Blocks.AIR.defaultBlockState());
+        check(history.in(connection, Level.NETHER).contains(pos), "a missing connection must not mutate history");
     }
 
     private static void testDelayedUpdatesAndChunkReplacement() {
@@ -70,9 +93,11 @@ public final class StorageBlockStatesTest {
         var index = new StorageBlockStates(state -> state.is(Blocks.CHEST) || state.is(Blocks.BARREL));
         var location = new BlockPos(48, -64, -32);
         index.queue(chunk);
+        check(index.pendingChunkCount() == 1 && index.completedChunkCount() == 0,
+            "diagnostics report the queued scan");
 
         // The server has not yet supplied a storage block.
-        index.tick(1, _ -> chunk);
+        check(index.tick(1, _ -> chunk) == 1, "the index reports work consumed to the scheduler");
         check(index.positions(chunk).isEmpty(), "an absent update must not invent storage");
 
         blocks.setBlockState(0, 0, 0, Blocks.CHEST.defaultBlockState());
@@ -98,7 +123,11 @@ public final class StorageBlockStatesTest {
         index.tick(8192, _ -> replacement);
         check(index.positions(replacement).contains(location) && !index.isPending(replacement),
             "completed scan keeps confirmed storage and is no longer pending");
+        check(index.pendingChunkCount() == 0 && index.completedChunkCount() == 1,
+            "diagnostics distinguish completed and pending scans");
         index.clear();
+        check(index.pendingChunkCount() == 0 && index.completedChunkCount() == 0,
+            "diagnostic scan counts reset with session data");
         check(index.positions(replacement).isEmpty(), "session cleanup removes cached positions");
     }
 

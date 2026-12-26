@@ -8,6 +8,10 @@ package meteordevelopment.meteorclient.systems.modules.render;
 final class NametagText {
     private NametagText() {}
 
+    static boolean showSelf(boolean ignored, boolean firstPerson, boolean freecam) {
+        return !ignored && (!firstPerson || freecam);
+    }
+
     static String shorten(String value, int maximum) {
         if (maximum <= 0 || value.codePointCount(0, value.length()) <= maximum) return value;
         int prefix = maximum >= 4 ? maximum - 3 : maximum;

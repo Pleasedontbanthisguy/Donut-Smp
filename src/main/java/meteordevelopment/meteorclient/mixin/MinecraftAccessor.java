@@ -42,6 +42,12 @@ public interface MinecraftAccessor {
     @Accessor("missTime")
     void meteor$setMissTime(int attackCooldown);
 
+    @Accessor("rightClickDelay")
+    int meteor$getRightClickDelay();
+
+    @Invoker("startUseItem")
+    void meteor$startUseItem();
+
     @Invoker("startAttack")
     boolean meteor$leftClick();
 

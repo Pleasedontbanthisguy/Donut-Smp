@@ -81,6 +81,11 @@ public abstract class Module implements ISerializable<Module>, Comparable<Module
         return null;
     }
 
+    /** Changes when the structure or availability of this module's custom controls changes. */
+    public long getWidgetRevision() {
+        return isActive() ? 1L : 0L;
+    }
+
     public void onActivate() {
     }
 

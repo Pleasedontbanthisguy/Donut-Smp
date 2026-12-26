@@ -6,6 +6,7 @@ package meteordevelopment.meteorclient.systems.modules.player;
 
 import meteordevelopment.meteorclient.MeteorClient;
 import meteordevelopment.meteorclient.events.game.GameLeftEvent;
+import meteordevelopment.meteorclient.events.packets.ServerPositionChangeEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.gui.GuiTheme;
 import meteordevelopment.meteorclient.gui.widgets.WWidget;
@@ -13,6 +14,8 @@ import meteordevelopment.meteorclient.gui.widgets.containers.WTable;
 import meteordevelopment.meteorclient.gui.widgets.containers.WVerticalList;
 import meteordevelopment.meteorclient.settings.BoolSetting;
 import meteordevelopment.meteorclient.settings.IntSetting;
+import meteordevelopment.meteorclient.settings.ItemListSetting;
+import meteordevelopment.meteorclient.settings.StringSetting;
 import meteordevelopment.meteorclient.settings.Setting;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
@@ -22,15 +25,28 @@ import meteordevelopment.meteorclient.systems.modules.world.ChunkInsights;
 import meteordevelopment.meteorclient.systems.waypoints.Waypoint;
 import meteordevelopment.meteorclient.systems.waypoints.Waypoints;
 import meteordevelopment.meteorclient.utils.world.Dimension;
+import meteordevelopment.meteorclient.utils.Utils;
 import meteordevelopment.orbit.EventHandler;
 import meteordevelopment.orbit.EventPriority;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.Connection;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.Permissions;
 import net.minecraft.server.players.NameAndId;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.decoration.ItemFrame;
+import net.minecraft.world.entity.Display;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.CampfireBlockEntity;
+import net.minecraft.world.level.block.entity.ShelfBlockEntity;
+import net.minecraft.world.phys.Vec3;
 
 import java.lang.ref.WeakReference;
 import java.util.List;
@@ -39,7 +55,7 @@ import java.util.UUID;
 public final class AutoRtp extends Module {
     private final Setting<Integer> interval = settings.getDefaultGroup().add(new IntSetting.Builder()
         .name("interval-seconds").description("Seconds of eligible gameplay between trips.")
-        .defaultValue(60).range(15, 600).sliderRange(15, 180).build());
+        .defaultValue(60).range(1, 600).sliderRange(1, 180).build());
     private final Setting<Boolean> startImmediately = settings.getDefaultGroup().add(new BoolSetting.Builder()
         .name("start-immediately").description("Begin the first trip as soon as it is safe to request.")
         .defaultValue(false).build());
@@ -47,8 +63,8 @@ public final class AutoRtp extends Module {
         .name("radius").description("Maximum distance on each horizontal axis from your current position.")
         .defaultValue(512).range(16, 2048).sliderRange(16, 2048).build());
     private final Setting<Integer> tripLimit = settings.getDefaultGroup().add(new IntSetting.Builder()
-        .name("trip-limit").description("Automatically stop after this many successful trips.")
-        .defaultValue(10).range(1, 100).sliderRange(1, 30).build());
+        .name("trip-limit").description("Automatically stop after this many successful trips; zero is unlimited.")
+        .defaultValue(10).range(0, 100).sliderRange(0, 30).build());
     private final Setting<Integer> minHealth = settings.getDefaultGroup().add(new IntSetting.Builder()
         .name("minimum-hearts").description("Pause below this many hearts. Zero allows any health while alive.")
         .defaultValue(6).range(0, 10).sliderRange(0, 10).build());
@@ -69,20 +85,54 @@ public final class AutoRtp extends Module {
         .name("allow-generated-clues").description("Allow leads near recognized generated structure clues.")
         .defaultValue(false).visible(stopOnLead::get).build());
 
+    private final Setting<Boolean> allowMultiplayer = settings.getDefaultGroup().add(new BoolSetting.Builder()
+        .name("allow-multiplayer").description("Allow server RTP commands; use only where permitted.")
+        .defaultValue(false).build());
+    private final Setting<String> remoteCommand = settings.getDefaultGroup().add(new StringSetting.Builder()
+        .name("server-rtp-command").description("Server command to request a random teleport, with or without /.")
+        .defaultValue("rtp").visible(allowMultiplayer::get).build());
+    private final Setting<Integer> remoteTimeout = settings.getDefaultGroup().add(new IntSetting.Builder()
+        .name("arrival-timeout-seconds").description("Stop if a server teleport is not observed within this time.")
+        .defaultValue(45).range(5, 180).sliderRange(5, 120).visible(allowMultiplayer::get).build());
+    private final Setting<Boolean> stopOnItem = settings.getDefaultGroup().add(new BoolSetting.Builder()
+        .name("stop-on-item").description("Stop when a selected item is received as a drop, display, frame, shelf or campfire item.")
+        .defaultValue(false).build());
+    private final Setting<List<Item>> targetItems = settings.getDefaultGroup().add(new ItemListSetting.Builder()
+        .name("target-items").description("Items to find; choose at least one before starting the search.")
+        .visible(stopOnItem::get).build());
+    private final Setting<Integer> itemRange = settings.getDefaultGroup().add(new IntSetting.Builder()
+        .name("item-range").description("Maximum distance in blocks; zero searches all loaded observations.")
+        .defaultValue(128).range(0, 512).sliderRange(0, 256).visible(stopOnItem::get).build());
+    private final Setting<Integer> itemWait = settings.getDefaultGroup().add(new IntSetting.Builder()
+        .name("item-survey-seconds").description("Time to observe received items after each arrival.")
+        .defaultValue(5).range(1, 60).sliderRange(1, 30).visible(stopOnItem::get).build());
+
     // Replacing the token cancels work queued by a previous activation.
     private volatile Object session;
     private final AutoRtpTimer timer = new AutoRtpTimer();
     private final AutoRtpJournal journal = new AutoRtpJournal(100);
     private WeakReference<IntegratedServer> journalServer = new WeakReference<>(null);
+    private WeakReference<Connection> journalConnection = new WeakReference<>(null);
+    private ResourceKey<Level> journalDimension;
     private BlockPos awaitingArrival;
     private boolean surveyReady;
     private int surveyTicks;
     private boolean pending;
+    private boolean remotePending;
+    private final AutoRtpRemoteArrival remoteArrival = new AutoRtpRemoteArrival();
+    private Connection remoteConnection;
+    private Level remoteLevel;
+    private Vec3 remoteOrigin;
+    private int remoteElapsed;
+    private final AutoRtpItemSurvey itemSurvey = new AutoRtpItemSurvey();
+    private int itemArrivalWait;
+    private BlockPos itemArrival;
+    private boolean itemSearchWasEnabled;
     private int trips;
     private String status = "Waiting for world";
 
     public AutoRtp() {
-        super(Categories.Player, "auto-rtp", "Periodically relocates you in a private single-player Overworld with commands enabled.");
+        super(Categories.Player, "auto-rtp", "Relocates periodically and can stop on selected items received by the client.");
     }
 
     @Override
@@ -90,19 +140,28 @@ public final class AutoRtp extends Module {
         session = new Object();
         timer.reset(startImmediately.get());
         journal.clear();
-        journalServer = new WeakReference<>(mc.getSingleplayerServer());
+        IntegratedServer server = mc.getSingleplayerServer();
+        boolean remote = server == null || server.isPublished();
+        journalServer = new WeakReference<>(remote ? null : server);
+        journalConnection = new WeakReference<>(remote && mc.getConnection() != null
+            ? mc.getConnection().getConnection() : null);
+        journalDimension = null;
         awaitingArrival = null;
         surveyReady = false;
         surveyTicks = 0;
         trips = 0;
         status = "Waiting for world";
         pending = false;
+        resetRemote();
+        itemSearchWasEnabled = stopOnItem.get();
+        startItemSurvey(mc.player != null ? mc.player.blockPosition() : null);
     }
 
     @Override
     public void onDeactivate() {
         session = null;
         pending = false;
+        resetRemote();
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -110,6 +169,8 @@ public final class AutoRtp extends Module {
         session = null;
         journal.clear();
         journalServer.clear();
+        journalConnection.clear();
+        journalDimension = null;
         awaitingArrival = null;
         disable();
     }
@@ -124,30 +185,59 @@ public final class AutoRtp extends Module {
     @EventHandler
     private void onTick(TickEvent.Post event) {
         IntegratedServer server = mc.getSingleplayerServer();
-        if (server == null || server.isPublished()) {
-            stop("Auto RTP requires a private single-player world.");
+        boolean remote = server == null || server.isPublished();
+        if (remote && !allowMultiplayer.get()) {
+            stop("Enable Allow Multiplayer to use a server RTP command.");
             return;
         }
         if (mc.player == null || mc.level == null) {
             status = "Waiting for world";
             return;
         }
-        if (!mc.player.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER)) {
+        if (!remote && !mc.player.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER)) {
             stop("Enable commands in this world to use Auto RTP.");
             return;
         }
-        if (trips >= tripLimit.get()) {
-            stop("Trip limit reached.");
-            return;
-        }
         if (pending) {
-            status = progress() + " | relocating";
+            if (remotePending) checkRemoteArrival();
+            else status = progress() + " | relocating";
             return;
         }
         String pause = pauseReason();
         if (pause != null) {
             status = progress() + " | " + pause;
             return;
+        }
+        if (stopOnItem.get() != itemSearchWasEnabled) {
+            itemSearchWasEnabled = stopOnItem.get();
+            startItemSurvey(mc.player.blockPosition());
+        }
+        if (stopOnItem.get()) {
+            if (targetItems.get().isEmpty()) {
+                status = progress() + " | select target items";
+                return;
+            }
+            if (itemArrival != null) {
+                BlockPos current = mc.player.blockPosition();
+                boolean loaded = mc.level.getChunkSource().hasChunk(current.getX() >> 4, current.getZ() >> 4);
+                var arrival = AutoRtpItemSurvey.arrival(itemArrival, current, loaded);
+                if (arrival != AutoRtpItemSurvey.Arrival.Ready) {
+                    if (++itemArrivalWait > 200) {
+                        stop(arrival == AutoRtpItemSurvey.Arrival.WaitingForChunk
+                            ? "Destination chunk did not load for the item survey."
+                            : "Could not confirm arrival for the item survey.");
+                    } else status = progress() + (arrival == AutoRtpItemSurvey.Arrival.WaitingForChunk
+                        ? " | loading destination chunk" : " | waiting for arrival");
+                    return;
+                }
+                itemArrival = null;
+            }
+            AutoRtpItemSurvey.Step itemStep = itemSurvey.tick();
+            if (itemStep.sample() && checkItems()) return;
+            if (itemStep.waiting()) {
+                status = progress() + " | surveying received items";
+                return;
+            }
         }
         if (stopOnLead.get()) {
             if (--surveyTicks <= 0) {
@@ -161,6 +251,10 @@ public final class AutoRtp extends Module {
             surveyTicks = 0;
             awaitingArrival = null;
         }
+        if (limitReached()) {
+            stop("Trip limit reached.");
+            return;
+        }
         if (!timer.tick(true, interval.get() * 20)) {
             status = progress() + " | " + timer.remainingSeconds(interval.get() * 20) + "s";
             return;
@@ -169,6 +263,11 @@ public final class AutoRtp extends Module {
         if (stopOnLead.get() && !checkNearbyLeads()) {
             if (isActive()) timer.interrupted();
             surveyReady = false;
+            return;
+        }
+        if (stopOnItem.get() && checkItems()) return;
+        if (remote) {
+            requestRemoteTrip();
             return;
         }
         pending = true;
@@ -244,9 +343,136 @@ public final class AutoRtp extends Module {
                 }
                 surveyReady = false;
                 surveyTicks = 0;
-                if (trips >= tripLimit.get()) stop("Trip limit reached.");
+                startItemSurvey(destination);
+                if (limitReached() && !stopOnItem.get() && !stopOnLead.get()) stop("Trip limit reached.");
             } else timer.interrupted();
         });
+    }
+
+    // This event reports the displacement actually applied on Minecraft's client thread.
+    @EventHandler
+    private void onServerPosition(ServerPositionChangeEvent event) {
+        if (!remotePending || mc.player == null || mc.level != remoteLevel || mc.getConnection() == null
+            || mc.getConnection().getConnection() != remoteConnection) return;
+        remoteArrival.observe(remoteOrigin, mc.player.position(), event.dx(), event.dy(), event.dz());
+    }
+
+    private void requestRemoteTrip() {
+        if (mc.getConnection() == null) {
+            stop("Server connection is unavailable.");
+            return;
+        }
+        String command = remoteCommand.get().trim();
+        if (command.startsWith("/")) command = command.substring(1).trim();
+        if (command.isEmpty() || command.indexOf('\n') >= 0 || command.indexOf('\r') >= 0) {
+            stop("Set a valid server RTP command.");
+            return;
+        }
+        remoteOrigin = mc.player.position();
+        remoteLevel = mc.level;
+        remoteElapsed = 0;
+        remoteArrival.clear();
+        remoteConnection = mc.getConnection().getConnection();
+        if (journalServer.get() == null && journalDimension == null) {
+            if (journalConnection.get() == null) journalConnection = new WeakReference<>(remoteConnection);
+            if (journalConnection.get() == remoteConnection) journalDimension = remoteLevel.dimension();
+        }
+        pending = true;
+        remotePending = true;
+        status = progress() + " | waiting for server RTP";
+        try {
+            mc.player.connection.sendCommand(command);
+        } catch (RuntimeException exception) {
+            MeteorClient.LOG.error("Auto RTP could not send server command", exception);
+            stop("Could not send the RTP command.");
+        }
+    }
+
+    private void checkRemoteArrival() {
+        if (mc.level != remoteLevel || mc.getConnection() == null || mc.getConnection().getConnection() != remoteConnection) {
+            stop("Server connection changed while awaiting RTP.");
+            return;
+        }
+        BlockPos destination = remoteArrival.destination();
+        if (destination != null) {
+            BlockPos origin = BlockPos.containing(remoteOrigin);
+            resetRemote();
+            pending = false;
+            trips++;
+            if (journalContextCurrent()) journal.add(new AutoRtpJournal.Trip(trips, origin, destination));
+            surveyReady = false;
+            surveyTicks = 0;
+            awaitingArrival = destination;
+            startItemSurvey(destination);
+            if (limitReached() && !stopOnItem.get() && !stopOnLead.get()) stop("Trip limit reached.");
+            return;
+        }
+        if (++remoteElapsed >= remoteTimeout.get() * 20) {
+            stop("No server teleport confirmed; check the RTP command or cooldown.");
+            return;
+        }
+        status = progress() + " | waiting for server RTP";
+    }
+
+    private void resetRemote() {
+        remotePending = false;
+        remoteConnection = null;
+        remoteLevel = null;
+        remoteArrival.clear();
+        remoteOrigin = null;
+        remoteElapsed = 0;
+    }
+
+    private boolean limitReached() {
+        return tripLimit.get() > 0 && trips >= tripLimit.get();
+    }
+
+    private void startItemSurvey(BlockPos destination) {
+        itemArrival = stopOnItem.get() ? destination : null;
+        itemArrivalWait = 0;
+        itemSurvey.reset(stopOnItem.get() ? itemWait.get() * 20 : 0);
+    }
+
+    private boolean checkItems() {
+        List<Item> targets = targetItems.get();
+        if (targets.isEmpty()) return false;
+        Vec3 origin = mc.player.position();
+        double maxDistance = itemRange.get() == 0 ? Double.POSITIVE_INFINITY : (double) itemRange.get() * itemRange.get();
+        for (Entity entity : mc.level.entitiesForRendering()) {
+            if (entity.isRemoved() || entity.level() != mc.level || entity.position().distanceToSqr(origin) > maxDistance) continue;
+            ItemStack stack = entity instanceof ItemEntity drop ? drop.getItem()
+                : entity instanceof ItemFrame frame ? frame.getItem()
+                : entity instanceof Display.ItemDisplay display ? display.getItemStack() : ItemStack.EMPTY;
+            if (matchesItem(stack, targets)) {
+                stop("Found %s at %s (%s).".formatted(stack.getHoverName().getString(), entity.blockPosition().toShortString(),
+                    entity instanceof ItemEntity ? "dropped item" : "item display"));
+                return true;
+            }
+        }
+        for (BlockEntity block : Utils.blockEntities()) {
+            if (!(block instanceof ShelfBlockEntity) && !(block instanceof CampfireBlockEntity)) continue;
+            BlockPos pos = block.getBlockPos();
+            if (block.isRemoved() || !mc.level.getChunkSource().hasChunk(pos.getX() >> 4, pos.getZ() >> 4)
+                || mc.level.getBlockEntity(pos) != block) continue;
+            if (Vec3.atCenterOf(pos).distanceToSqr(origin) > maxDistance) continue;
+            Iterable<ItemStack> stacks = block instanceof ShelfBlockEntity shelf ? shelf.getItems()
+                : block instanceof CampfireBlockEntity campfire ? campfire.getItems() : List.of();
+            for (ItemStack stack : stacks) {
+                if (!matchesItem(stack, targets)) continue;
+                stop("Found %s at %s (%s).".formatted(stack.getHoverName().getString(), pos.toShortString(),
+                    block instanceof ShelfBlockEntity ? "shelf" : "campfire"));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean matchesItem(ItemStack stack, List<Item> targets) {
+        return stack != null && matchesItem(stack.isEmpty(), stack.getItem(), targets);
+    }
+
+    static boolean matchesItem(boolean empty, Item item, List<Item> targets) {
+        return !empty && !targets.isEmpty() && targets.contains(item);
     }
 
     private boolean checkNearbyLeads() {
@@ -292,7 +518,9 @@ public final class AutoRtp extends Module {
     @Override
     public WWidget getWidget(GuiTheme theme) {
         WVerticalList list = theme.verticalList();
-        list.add(theme.label("Trip journal for this activation; positions are recorded by the local server."));
+        list.add(theme.label("Trip journal records arrivals observed during this activation."));
+        list.add(theme.label("On servers, another position correction may be mistaken for an RTP arrival."));
+        list.add(theme.label("Item searches use received drops and displays; unopened chest contents are unavailable."));
         list.add(theme.label("Base leads are clues, and loaded chunks may not reveal every location."));
         WTable table = list.add(theme.table()).widget();
         int[] page = {0};
@@ -310,8 +538,8 @@ public final class AutoRtp extends Module {
     private void fillJournal(GuiTheme theme, WTable table, int[] page) {
         table.clear();
         List<AutoRtpJournal.Trip> entries = journal.newestFirst();
-        IntegratedServer menuServer = journalServer.get();
-        if (menuServer == null || menuServer != mc.getSingleplayerServer() || mc.level == null || entries.isEmpty()) {
+        Object menuGeneration = journal.generation();
+        if (!journalContextCurrent() || entries.isEmpty()) {
             page[0] = 0;
             table.add(theme.label("No recorded trips in this world."));
             return;
@@ -325,20 +553,27 @@ public final class AutoRtp extends Module {
             table.add(theme.label("Trip " + trip.number() + " | " + trip.destination().toShortString()
                 + " | " + Math.round(trip.horizontalDistance()) + " blocks horizontal"));
             var save = table.add(theme.button("Save waypoint")).widget();
-            save.action = () -> saveTrip(trip, menuServer);
+            save.action = () -> saveTrip(trip, menuGeneration);
             var copy = table.add(theme.button("Copy XYZ")).widget();
-            copy.action = () -> copyTrip(trip, menuServer);
+            copy.action = () -> copyTrip(trip, menuGeneration);
             table.row();
         }
     }
 
-    private boolean tripStillAvailable(AutoRtpJournal.Trip trip, IntegratedServer menuServer) {
-        return menuServer != null && menuServer == journalServer.get() && menuServer == mc.getSingleplayerServer()
-            && mc.level != null && journal.contains(trip);
+    private boolean journalContextCurrent() {
+        if (mc.level == null) return false;
+        IntegratedServer server = journalServer.get();
+        if (server != null) return server == mc.getSingleplayerServer();
+        Connection connection = mc.getConnection() != null ? mc.getConnection().getConnection() : null;
+        return AutoRtpJournal.sameRemoteWorld(journalConnection.get(), connection, journalDimension, mc.level.dimension());
     }
 
-    private void saveTrip(AutoRtpJournal.Trip trip, IntegratedServer menuServer) {
-        if (!tripStillAvailable(trip, menuServer)) {
+    private boolean tripStillAvailable(AutoRtpJournal.Trip trip, Object menuGeneration) {
+        return journalContextCurrent() && journal.contains(trip, menuGeneration);
+    }
+
+    private void saveTrip(AutoRtpJournal.Trip trip, Object menuGeneration) {
+        if (!tripStillAvailable(trip, menuGeneration)) {
             warning("That trip is no longer available; refresh the journal.");
             return;
         }
@@ -357,8 +592,8 @@ public final class AutoRtp extends Module {
         info("Saved trip %d at %s.", trip.number(), trip.destination().toShortString());
     }
 
-    private void copyTrip(AutoRtpJournal.Trip trip, IntegratedServer menuServer) {
-        if (!tripStillAvailable(trip, menuServer)) {
+    private void copyTrip(AutoRtpJournal.Trip trip, Object menuGeneration) {
+        if (!tripStillAvailable(trip, menuGeneration)) {
             warning("That trip is no longer available; refresh the journal.");
             return;
         }
@@ -380,7 +615,7 @@ public final class AutoRtp extends Module {
     }
 
     private String progress() {
-        return trips + "/" + tripLimit.get();
+        return trips + "/" + (tripLimit.get() == 0 ? "unlimited" : tripLimit.get());
     }
 
     @Override
@@ -389,7 +624,7 @@ public final class AutoRtp extends Module {
     }
 
     private void stop(String reason) {
-        info(reason);
+        info("%s", reason);
         disable();
     }
 }

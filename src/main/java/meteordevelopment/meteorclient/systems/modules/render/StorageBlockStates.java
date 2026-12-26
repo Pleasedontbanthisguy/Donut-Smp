@@ -57,6 +57,14 @@ final class StorageBlockStates {
         return job != null && job.chunk == chunk;
     }
 
+    int completedChunkCount() {
+        return positions.size();
+    }
+
+    int pendingChunkCount() {
+        return pending.size();
+    }
+
     void queue(LevelChunk chunk) {
         if (positions.containsKey(chunk)) return;
         Pending current = pending.get(chunk.getPos());
@@ -79,7 +87,8 @@ final class StorageBlockStates {
         return (pos.getX() & 15) | ((pos.getZ() & 15) << 4) | ((pos.getY() & 15) << 8);
     }
 
-    void tick(int budget, Function<ChunkPos, LevelChunk> loaded) {
+    int tick(int budget, Function<ChunkPos, LevelChunk> loaded) {
+        int initial = budget;
         while (budget > 0 && !pending.isEmpty()) {
             var entry = pending.pollFirstEntry();
             Pending job = entry.getValue();
@@ -95,6 +104,7 @@ final class StorageBlockStates {
             if (job.scan.done(sections.length)) positions.put(job.chunk, job.scan.positions);
             else pending.putLast(entry.getKey(), job);
         }
+        return initial - budget;
     }
 
     void forget(LevelChunk chunk) {

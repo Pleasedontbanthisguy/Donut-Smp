@@ -4,6 +4,8 @@
  */
 package meteordevelopment.meteorclient.systems.modules.render;
 
+import net.minecraft.world.phys.Vec3;
+
 import java.util.UUID;
 
 public final class ESPProximityWatchTest {
@@ -19,6 +21,43 @@ public final class ESPProximityWatchTest {
         verticalAndInvalidData();
         duplicatesAndCapacity();
         formatting();
+        watchOrigin();
+        watchPointMarker();
+    }
+
+    private static void watchPointMarker() {
+        Vec3 point = new Vec3(100, 70, -20), camera = new Vec3(97, 66, -20);
+        check(ESP.watchMarkerDistanceSquared(ESP.WatchOrigin.Fixed, point, true, camera) == 25,
+            "marker distance uses the camera and all three coordinates");
+        check(Double.isNaN(ESP.watchMarkerDistanceSquared(ESP.WatchOrigin.Player, point, true, camera)),
+            "player-relative watch has no fixed-point marker");
+        check(Double.isNaN(ESP.watchMarkerDistanceSquared(ESP.WatchOrigin.Fixed, point, false, camera)),
+            "a point from a different world is not marked");
+        check(Double.isNaN(ESP.watchMarkerDistanceSquared(ESP.WatchOrigin.Fixed, null, true, camera)),
+            "an unmarked point is not displayed");
+        check(Double.isNaN(ESP.watchMarkerDistanceSquared(ESP.WatchOrigin.Fixed, point, true, new Vec3(100, 70, -18))),
+            "the marker hides within two blocks of the camera");
+        check(Double.isNaN(ESP.watchMarkerDistanceSquared(ESP.WatchOrigin.Fixed, point, true, new Vec3(Double.NaN, 0, 0))),
+            "invalid camera positions are rejected");
+        check(Double.isNaN(ESP.watchMarkerDistanceSquared(ESP.WatchOrigin.Fixed, new Vec3(Double.POSITIVE_INFINITY, 0, 0), true, camera)),
+            "invalid marked positions are rejected");
+    }
+
+    private static void watchOrigin() {
+        Vec3 player = new Vec3(10, 64, 12), anchor = new Vec3(100, 70, -20);
+        check(ESP.resolveWatchOrigin(ESP.WatchOrigin.Player, player, anchor, true).equals(player),
+            "player watch follows the player's current position");
+        check(ESP.resolveWatchOrigin(ESP.WatchOrigin.Fixed, player, anchor, true).equals(anchor),
+            "fixed watch uses the marked position");
+        check(ESP.resolveWatchOrigin(ESP.WatchOrigin.Fixed, player, anchor, false) == null,
+            "a point from another world cannot be used");
+        check(ESP.resolveWatchOrigin(ESP.WatchOrigin.Fixed, player, null, true) == null,
+            "fixed watch waits when no point was marked");
+        check(ESP.resolveWatchOrigin(ESP.WatchOrigin.Fixed, player, new Vec3(Double.NaN, 0, 0), true) == null,
+            "invalid watch coordinates are rejected");
+        var moving = new ESP.WatchConfig(ESP.WatchKind.Players, ESP.WatchOrigin.Player, false, true, 0, 48, 8, 0, false, true);
+        var fixed = new ESP.WatchConfig(ESP.WatchKind.Players, ESP.WatchOrigin.Fixed, false, true, 0, 48, 8, 0, false, true);
+        check(!moving.equals(fixed), "changing the origin resets the watch baseline");
     }
 
     private static ESP.WatchObservation observation(UUID id, double distance, double height) {

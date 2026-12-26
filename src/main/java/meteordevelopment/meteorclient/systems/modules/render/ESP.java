@@ -30,6 +30,8 @@ import meteordevelopment.meteorclient.systems.modules.combat.KillAura;
 import meteordevelopment.meteorclient.systems.waypoints.Waypoint;
 import meteordevelopment.meteorclient.systems.waypoints.Waypoints;
 import meteordevelopment.meteorclient.utils.entity.EntityUtils;
+import meteordevelopment.meteorclient.utils.entity.simulator.ProjectileEntitySimulator;
+import meteordevelopment.meteorclient.utils.entity.simulator.SimulationStep;
 import meteordevelopment.meteorclient.utils.misc.Keybind;
 import meteordevelopment.meteorclient.utils.misc.input.KeyAction;
 import meteordevelopment.meteorclient.utils.player.PlayerUtils;
@@ -53,6 +55,8 @@ import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.item.ItemStack;
 import org.joml.Vector2d;
@@ -68,11 +72,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.PriorityQueue;
 import java.util.UUID;
+import java.util.function.Function;
 
 public class ESP extends Module {
     private static final EquipmentSlot[] ARMOR_SLOTS = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
     private final ESPMotionHistory motionHistory = new ESPMotionHistory();
     private final ESPMotionSelection<Entity> motionSelection = new ESPMotionSelection<>(ESPMotionHistory.MAX_ENTITIES);
+    private final PlayerSkeletonGeometry playerSkeletonGeometry = new PlayerSkeletonGeometry();
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgColors = settings.createGroup("Colors");
 
@@ -346,18 +352,34 @@ public class ESP extends Module {
         .visible(dropsEnabled::get)
         .build());
 
+    private final Setting<DropOrigin> dropsOrigin = sgDrops.add(new EnumSetting.Builder<DropOrigin>()
+        .name("drop-origin")
+        .description("Measure dropped item range, height and distance from your player or camera.")
+        .defaultValue(DropOrigin.Player)
+        .visible(dropsEnabled::get)
+        .build());
+
     private final Setting<Integer> dropsRange = sgDrops.add(new IntSetting.Builder()
         .name("drop-range")
-        .description("Maximum distance from the player in blocks. Zero includes all tracked items.")
-        .defaultValue(96)
-        .range(0, 512)
-        .sliderRange(0, 256)
+        .description("Maximum distance from the selected origin in blocks. Zero includes all tracked items.")
+        .defaultValue(0)
+        .range(0, 2048)
+        .sliderRange(0, 512)
+        .visible(dropsEnabled::get)
+        .build());
+
+    private final Setting<Integer> dropsMinimumDistance = sgDrops.add(new IntSetting.Builder()
+        .name("drop-minimum-distance")
+        .description("Skip nearby drops so farther tracked items have room in the sample. Zero includes all distances.")
+        .defaultValue(0)
+        .range(0, 2048)
+        .sliderRange(0, 512)
         .visible(dropsEnabled::get)
         .build());
 
     private final Setting<Integer> dropsHeight = sgDrops.add(new IntSetting.Builder()
         .name("drop-height")
-        .description("Maximum vertical difference from the player. Zero includes all heights.")
+        .description("Maximum vertical difference from the selected origin. Zero includes all heights.")
         .defaultValue(0)
         .range(0, 384)
         .sliderRange(0, 96)
@@ -433,6 +455,13 @@ public class ESP extends Module {
         .description("Show direction arrows for matching drops outside the view.")
         .defaultValue(true)
         .visible(() -> dropsEnabled.get() && dropsLabels.get())
+        .build());
+
+    private final Setting<Boolean> dropsPrioritizeOnScreen = sgDrops.add(new BoolSetting.Builder()
+        .name("drop-prioritize-on-screen")
+        .description("Give on-screen live drop labels first use of the label limit. Edge arrows fill remaining slots.")
+        .defaultValue(false)
+        .visible(() -> dropsEnabled.get() && dropsLabels.get() && dropsEdges.get())
         .build());
 
     private final Setting<Integer> dropsDisplayLimit = sgDrops.add(new IntSetting.Builder()
@@ -751,6 +780,98 @@ public class ESP extends Module {
         .name("projectile-marker-color").description("Color used for projectile labels, boxes, and observed paths.")
         .defaultValue(new SettingColor(255, 152, 107, 230)).visible(projectileMonitor::get).build());
 
+    private final Setting<Boolean> projectileForecast = sgProjectiles.add(new BoolSetting.Builder()
+        .name("projectile-forecast")
+        .description("Simulate nearby supported projectiles against the current world and your current position. Estimates can be wrong.")
+        .defaultValue(false)
+        .visible(projectileMonitor::get)
+        .build());
+
+    private final Setting<Integer> forecastTicks = sgProjectiles.add(new IntSetting.Builder()
+        .name("forecast-ticks")
+        .description("Maximum simulated ticks per projectile. Shorter forecasts cost less.")
+        .defaultValue(20)
+        .range(2, 40)
+        .sliderRange(2, 40)
+        .visible(() -> projectileMonitor.get() && projectileForecast.get())
+        .build());
+
+    private final Setting<Integer> forecastLimit = sgProjectiles.add(new IntSetting.Builder()
+        .name("forecast-projectile-limit")
+        .description("Maximum nearby projectiles to simulate per sample.")
+        .defaultValue(8)
+        .range(1, 16)
+        .sliderRange(1, 16)
+        .visible(() -> projectileMonitor.get() && projectileForecast.get())
+        .build());
+
+    private final Setting<ForecastOrder> forecastOrder = sgProjectiles.add(new EnumSetting.Builder<ForecastOrder>()
+        .name("forecast-priority")
+        .description("Choose which sampled projectiles to simulate first when the forecast limit is reached.")
+        .defaultValue(ForecastOrder.Closing)
+        .visible(() -> projectileMonitor.get() && projectileForecast.get())
+        .build());
+
+    private final Setting<Boolean> forecastIgnoreOwn = sgProjectiles.add(new BoolSetting.Builder()
+        .name("forecast-ignore-own")
+        .description("Skip projectiles whose owner is known to be you. Unknown owners are retained.")
+        .defaultValue(true)
+        .visible(() -> projectileMonitor.get() && projectileForecast.get())
+        .build());
+
+    private final Setting<Boolean> forecastPaths = sgProjectiles.add(new BoolSetting.Builder()
+        .name("forecast-paths")
+        .description("Draw estimated paths for projectiles predicted to contact you.")
+        .defaultValue(true)
+        .visible(() -> projectileMonitor.get() && projectileForecast.get())
+        .build());
+
+    private final Setting<Boolean> forecastPanel = sgProjectiles.add(new BoolSetting.Builder()
+        .name("forecast-panel")
+        .description("Show the nearest predicted contact and how many projectiles were checked.")
+        .defaultValue(true)
+        .visible(() -> projectileMonitor.get() && projectileForecast.get())
+        .build());
+
+    private final Setting<Boolean> forecastChat = sgProjectiles.add(new BoolSetting.Builder()
+        .name("forecast-chat")
+        .description("Report newly predicted contacts in local chat.")
+        .defaultValue(false)
+        .visible(() -> projectileMonitor.get() && projectileForecast.get())
+        .build());
+
+    private final Setting<Boolean> forecastSound = sgProjectiles.add(new BoolSetting.Builder()
+        .name("forecast-sound")
+        .description("Play a local chime for a newly predicted contact.")
+        .defaultValue(false)
+        .visible(() -> projectileMonitor.get() && projectileForecast.get())
+        .build());
+
+    private final Setting<Integer> forecastAlertWithin = sgProjectiles.add(new IntSetting.Builder()
+        .name("forecast-alert-within")
+        .description("Record and alert when a possible contact is within this many simulated ticks.")
+        .defaultValue(20)
+        .range(1, 40)
+        .sliderRange(1, 40)
+        .visible(() -> projectileMonitor.get() && projectileForecast.get())
+        .build());
+
+    private final Setting<Integer> forecastCooldown = sgProjectiles.add(new IntSetting.Builder()
+        .name("forecast-alert-cooldown")
+        .description("Minimum seconds between forecast alerts; the forecast remains visible.")
+        .defaultValue(3)
+        .range(0, 60)
+        .sliderRange(0, 30)
+        .visible(() -> projectileMonitor.get() && projectileForecast.get() && (forecastChat.get() || forecastSound.get()))
+        .build());
+
+    private final Setting<SettingColor> forecastColor = sgProjectiles.add(new ColorSetting.Builder()
+        .name("forecast-color")
+        .description("Color for estimated contact paths and the forecast panel.")
+        .defaultValue(new SettingColor(255, 125, 95, 230))
+        .visible(() -> projectileMonitor.get() && projectileForecast.get())
+        .build());
+
     private final SettingGroup sgGear = settings.createGroup("Equipment Catalog");
 
     private final Setting<Boolean> gearEnabled = sgGear.add(new BoolSetting.Builder()
@@ -983,8 +1104,20 @@ public class ESP extends Module {
 
     private final Setting<Boolean> watchEnabled = sgWatch.add(new BoolSetting.Builder()
         .name("proximity-watch")
-        .description("Watch loaded entities near your player and keep a local event list.")
+        .description("Watch loaded entities near your player or a marked point and keep a local event list.")
         .defaultValue(false)
+        .build());
+
+    private final Setting<WatchOrigin> watchOrigin = sgWatch.add(new EnumSetting.Builder<WatchOrigin>()
+        .name("watch-origin")
+        .description("Measure from your player or a session-only point marked in Proximity Events.")
+        .defaultValue(WatchOrigin.Player).visible(watchEnabled::get).build());
+
+    private final Setting<Boolean> watchPointMarker = sgWatch.add(new BoolSetting.Builder()
+        .name("watch-point-marker")
+        .description("Show the fixed watch point's distance and direction when more than two blocks from the camera.")
+        .defaultValue(false)
+        .visible(() -> watchEnabled.get() && watchOrigin.get() == WatchOrigin.Fixed)
         .build());
 
     private final Setting<WatchKind> watchKind = sgWatch.add(new EnumSetting.Builder<WatchKind>()
@@ -1010,7 +1143,7 @@ public class ESP extends Module {
 
     private final Setting<Integer> watchRadius = sgWatch.add(new IntSetting.Builder()
         .name("watch-radius")
-        .description("Record an arrival when a loaded entity enters this radius from your player.")
+        .description("Record an arrival when a loaded entity enters this radius from the watch origin.")
         .defaultValue(48)
         .range(4, 256)
         .sliderRange(4, 128)
@@ -1167,6 +1300,13 @@ public class ESP extends Module {
         .defaultValue(true)
         .build());
 
+    private final Setting<FocusMarkerStyle> focusMarkerStyle = sgFocus.add(new EnumSetting.Builder<FocusMarkerStyle>()
+        .name("focus-marker-style")
+        .description("Use a small diamond above the target or frame its visible bounds with open brackets.")
+        .defaultValue(FocusMarkerStyle.Diamond)
+        .visible(focusMarker::get)
+        .build());
+
     private final Setting<Boolean> focusEdge = sgFocus.add(new BoolSetting.Builder()
         .name("focus-edge-arrow")
         .description("Show a direction arrow when the pinned entity is outside the view.")
@@ -1194,6 +1334,13 @@ public class ESP extends Module {
         .visible(focusCard::get)
         .build());
 
+    private final Setting<Boolean> focusLiveStatus = sgFocus.add(new BoolSetting.Builder()
+        .name("focus-live-status")
+        .description("Show the pinned entity's observed pose, mount, item use, low air, fire, and freezing.")
+        .defaultValue(false)
+        .visible(focusCard::get)
+        .build());
+
     private final Setting<SettingColor> focusColor = sgFocus.add(new ColorSetting.Builder()
         .name("focus-color")
         .description("Color of the pinned entity marker.")
@@ -1206,12 +1353,26 @@ public class ESP extends Module {
         .defaultValue(false)
         .build());
 
+    private final Setting<RadarStyle> radarStyle = sgRadar.add(new EnumSetting.Builder<RadarStyle>()
+        .name("radar-style")
+        .description("Choose the circular radar or the original square style.")
+        .defaultValue(RadarStyle.Modern)
+        .visible(radar::get)
+        .build());
+
     private final Setting<Integer> radarRange = sgRadar.add(new IntSetting.Builder()
         .name("radar-range")
         .description("Radar range in horizontal blocks.")
         .defaultValue(48)
-        .range(8, 256)
-        .sliderRange(8, 128)
+        .range(8, 1024)
+        .sliderRange(8, 512)
+        .visible(radar::get)
+        .build());
+
+    private final Setting<Boolean> radarPlayersOnly = sgRadar.add(new BoolSetting.Builder()
+        .name("radar-players-only")
+        .description("Only show loaded players selected in the main ESP entity list.")
+        .defaultValue(false)
         .visible(radar::get)
         .build());
 
@@ -1270,6 +1431,13 @@ public class ESP extends Module {
         .visible(radar::get)
         .build());
 
+    private final Setting<Boolean> radarDepthSummary = sgRadar.add(new BoolSetting.Builder()
+        .name("radar-lowest-player")
+        .description("Highlight the lowest drawn player at least four blocks below you and show their observed Y.")
+        .defaultValue(false)
+        .visible(radar::get)
+        .build());
+
     private final Setting<Integer> liveRenderRange = sgLimits.add(new IntSetting.Builder()
         .name("live-render-range")
         .description("Maximum distance from the camera for live ESP highlights. Zero keeps the normal Minecraft tracking range.")
@@ -1294,6 +1462,22 @@ public class ESP extends Module {
         .sliderRange(0, 128)
         .build());
 
+    private final Setting<LabelDetail> liveLabelDetail = sgLimits.add(new EnumSetting.Builder<LabelDetail>()
+        .name("live-label-detail")
+        .description("Automatic shortens labels when many eligible markers are on screen and prioritizes aimed or pinned targets.")
+        .defaultValue(LabelDetail.Full)
+        .visible(this::showsEntityLabels)
+        .build());
+
+    private final Setting<Integer> liveLabelDetailRange = sgLimits.add(new IntSetting.Builder()
+        .name("live-label-detail-range")
+        .description("In Adaptive mode, show details within this camera distance or for an aimed or pinned entity. Zero shows details only on aim or pin.")
+        .defaultValue(24)
+        .range(0, 1024)
+        .sliderRange(0, 128)
+        .visible(() -> showsEntityLabels() && liveLabelDetail.get() == LabelDetail.Adaptive)
+        .build());
+
     private final Setting<Boolean> compactHealthLabels = sgLimits.add(new BoolSetting.Builder()
         .name("compact-health-labels")
         .description("Try a shorter name and distance label when a full 2D health label does not fit.")
@@ -1305,7 +1489,7 @@ public class ESP extends Module {
     public final Setting<Mode> mode = sgGeneral.add(new EnumSetting.Builder<Mode>()
         .name("mode")
         .description("Rendering mode.")
-        .defaultValue(Mode.Shader)
+        .defaultValue(Mode.Glow)
         .build()
     );
 
@@ -1343,27 +1527,71 @@ public class ESP extends Module {
         .description("Shows a compact name, distance, and observed health on 2D boxes and offscreen arrows. Crowded labels may be hidden.")
         .defaultValue(false).visible(() -> mode.get() == Mode._2D).build());
 
+    private final Setting<Boolean> healthMeters = sgGeneral.add(new BoolSetting.Builder()
+        .name("2d-health-meters")
+        .description("Show a small health meter beside visible living entities using the health observed by the client.")
+        .defaultValue(false).visible(() -> mode.get() == Mode._2D).build());
+
     private final Setting<Boolean> shaderEntityLabels = sgGeneral.add(new BoolSetting.Builder()
         .name("shader-entity-labels")
         .description("Show tracked names, distance, and equipment in Shader and Glow modes.")
-        .defaultValue(true).visible(() -> mode.get() == Mode.Shader || mode.get() == Mode.Glow).build());
+        .defaultValue(true).visible(this::supportsSoftGlow).build());
 
     private final Setting<Boolean> shaderEquipmentDetails = sgGeneral.add(new BoolSetting.Builder()
         .name("shader-equipment-details")
         .description("Include tracked offhand items and equipped armor slots in entity labels.")
         .defaultValue(true).visible(() -> (mode.get() == Mode.Shader || mode.get() == Mode.Glow) && shaderEntityLabels.get()).build());
 
+    private final Setting<Boolean> shaderLabelHealth = sgGeneral.add(new BoolSetting.Builder()
+        .name("shader-label-health")
+        .description("Include observed health alongside equipment when a Shader or Glow label shows details.")
+        .defaultValue(false)
+        .visible(() -> supportsSoftGlow() && shaderEntityLabels.get() && liveLabelDetail.get() != LabelDetail.Compact)
+        .build());
+
+    private final Setting<Boolean> shaderLabelHeight = sgGeneral.add(new BoolSetting.Builder()
+        .name("shader-label-height")
+        .description("Show how many blocks an entity is above or below the camera in Shader and Glow labels.")
+        .defaultValue(false)
+        .visible(() -> supportsSoftGlow() && shaderEntityLabels.get())
+        .build());
+
     private final Setting<Boolean> prioritizePlayerLabels = sgGeneral.add(new BoolSetting.Builder()
         .name("prioritize-player-labels")
         .description("Give player labels first pick of screen space when entities crowd together.")
-        .defaultValue(false).visible(() -> (mode.get() == Mode._2D && entityLabels.get())
-            || ((mode.get() == Mode.Shader || mode.get() == Mode.Glow) && shaderEntityLabels.get())).build());
+        .defaultValue(false).visible(this::showsEntityLabels).build());
+
+    private final Setting<Boolean> prioritizeAimedLabel = sgGeneral.add(new BoolSetting.Builder()
+        .name("prioritize-aimed-label")
+        .description("Give the entity under your crosshair priority over other labels, after your pinned entity if pin priority is enabled.")
+        .defaultValue(false).visible(this::showsEntityLabels).build());
+
+    private final Setting<Boolean> prioritizeFocusLabel = sgFocus.add(new BoolSetting.Builder()
+        .name("prioritize-focus-label")
+        .description("Give your pinned entity's label first pick of screen space when it passes the normal filters.")
+        .defaultValue(false)
+        .visible(this::showsEntityLabels)
+        .build());
 
     private final Setting<Boolean> avoidHudLabels = sgGeneral.add(new BoolSetting.Builder()
         .name("2d-labels-avoid-hud")
         .description("Keeps entity labels out of visible chat and game notifications.")
-        .defaultValue(true).visible(() -> (mode.get() == Mode._2D && entityLabels.get())
-            || ((mode.get() == Mode.Shader || mode.get() == Mode.Glow) && shaderEntityLabels.get())).build());
+        .defaultValue(true).visible(this::showsEntityLabels).build());
+
+    private final Setting<Boolean> playerSkeletons = sgGeneral.add(new BoolSetting.Builder()
+        .name("player-skeletons")
+        .description("Draw approximate upright player skeletons using ESP filters and colors. Skeleton ESP takes precedence when enabled.")
+        .defaultValue(false).build());
+
+    private final Setting<Boolean> playerSkeletonJoints = sgGeneral.add(new BoolSetting.Builder()
+        .name("player-skeleton-joints")
+        .description("Mark the estimated shoulder and hip pivots on player skeletons.")
+        .defaultValue(false).visible(playerSkeletons::get).build());
+
+    private final Setting<Double> playerSkeletonMotion = sgGeneral.add(new DoubleSetting.Builder()
+        .name("player-skeleton-motion")
+        .description("Scale the estimated walking swing; zero keeps limbs upright.")
+        .defaultValue(1).range(0, 1.5).sliderRange(0, 1.5).visible(playerSkeletons::get).build());
 
     private final Setting<Boolean> relationshipLines = sgGeneral.add(new BoolSetting.Builder()
         .name("relationship-lines")
@@ -1448,6 +1676,14 @@ public class ESP extends Module {
         .build()
     );
 
+    private final Setting<Boolean> auraStatusPanel = sgGeneral.add(new BoolSetting.Builder()
+        .name("aura-status-panel")
+        .description("Show Kill Aura's engaged target, health and distance, or when it has no engaged target.")
+        .defaultValue(true)
+        .visible(highlightAuraTargets::get)
+        .build()
+    );
+
     private final Setting<Boolean> highlightInvisible = sgGeneral.add(new BoolSetting.Builder()
         .name("highlight-invisible")
         .description("Uses a separate color for selected tracked entities with the invisibility flag.")
@@ -1464,22 +1700,22 @@ public class ESP extends Module {
     );
 
     public final Setting<Boolean> softGlow = sgGeneral.add(new BoolSetting.Builder()
-        .name("soft-glow").description("Add a soft halo around shader outlines.")
-        .defaultValue(true).visible(() -> mode.get() == Mode.Shader).build());
+        .name("soft-glow").description("Add a soft halo around Shader or Glow outlines.")
+        .defaultValue(true).visible(() -> mode.get() == Mode.Shader || mode.get() == Mode.Glow).build());
 
     public final Setting<Integer> glowRadius = sgGeneral.add(new IntSetting.Builder()
         .name("glow-radius").description("Width of the soft halo in pixels.")
         .defaultValue(6).range(1, 12).sliderRange(1, 12)
-        .visible(() -> mode.get() == Mode.Shader && softGlow.get()).build());
+        .visible(this::showsSoftGlowControls).build());
 
     private final Setting<Boolean> glowPulse = sgGeneral.add(new BoolSetting.Builder()
         .name("glow-pulse").description("Gently pulse the halo while keeping the outline steady.")
-        .defaultValue(false).visible(() -> mode.get() == Mode.Shader && softGlow.get()).build());
+        .defaultValue(false).visible(this::showsSoftGlowControls).build());
 
     private final Setting<Double> glowPulseSpeed = sgGeneral.add(new DoubleSetting.Builder()
         .name("glow-pulse-speed").description("Halo pulse cycles per second.")
         .defaultValue(0.6).range(0.25, 3).sliderRange(0.25, 3)
-        .visible(() -> mode.get() == Mode.Shader && softGlow.get() && glowPulse.get()).build());
+        .visible(() -> showsSoftGlowControls() && glowPulse.get()).build());
 
     public final Setting<Boolean> distanceFieldOutline = sgGeneral.add(new BoolSetting.Builder()
         .name("distance-field-outline")
@@ -1503,8 +1739,8 @@ public class ESP extends Module {
 
     public final Setting<Double> glowMultiplier = sgGeneral.add(new DoubleSetting.Builder()
         .name("glow-multiplier")
-        .description("Controls the halo strength in Shader mode.")
-        .visible(() -> mode.get() == Mode.Shader)
+        .description("Controls the halo strength in Shader and Glow modes.")
+        .visible(() -> mode.get() == Mode.Shader || (mode.get() == Mode.Glow && softGlow.get()))
         .decimalPlaces(3)
         .defaultValue(3.5)
         .min(0)
@@ -1709,12 +1945,66 @@ public class ESP extends Module {
     private ClientLevel lastSeenLevel;
     private Focus focus;
 
-    private record EntityLabel(Entity entity, double distanceSquared, double x, double y, double z, Color color, boolean screenSpace) {}
-    private static final Comparator<EntityLabel> CLOSEST_LABEL_FIRST = Comparator.comparingDouble(EntityLabel::distanceSquared)
+    private record EntityLabel(Entity entity, int priority, double distanceSquared, double x, double y, double z, Color color, boolean screenSpace) {}
+    private static final Comparator<EntityLabel> ENTITY_LABEL_ORDER = Comparator.comparingInt(EntityLabel::priority)
+        .thenComparingDouble(EntityLabel::distanceSquared)
         .thenComparingInt(label -> label.entity().getId());
-    private static final Comparator<EntityLabel> PLAYER_LABEL_FIRST = Comparator
-        .comparing((EntityLabel label) -> !(label.entity() instanceof Player)).thenComparing(CLOSEST_LABEL_FIRST);
-    private record LastSeen(EntityType<?> type, String name, AABB box, long seenAt) {}
+
+    private record EntityLabelFrame(Vec3 camera, int range, Entity pinned, Entity aimed, boolean preferPin, boolean preferAim,
+                                    boolean preferPlayers, LabelDetail detail, int detailRange) {
+        double distanceSquared(Entity entity) {
+            return entity.distanceToSqr(camera);
+        }
+
+        int priority(Entity entity) {
+            return entityLabelPriority(preferPin && entity == pinned, preferAim && entity == aimed,
+                preferPlayers && entity instanceof Player);
+        }
+
+        boolean showsDetails(EntityLabel label, boolean crowded) {
+            Entity entity = label.entity();
+            return detail.showsDetails(label.distanceSquared(), detailRange, entity == aimed || entity == pinned, crowded);
+        }
+    }
+
+    enum LabelDetail {
+        Full,
+        Adaptive,
+        Compact,
+        Automatic;
+
+        boolean showsDetails(double distanceSquared, int range, boolean inspected, boolean crowded) {
+            return switch (this) {
+                case Full -> true;
+                case Adaptive -> inspected || (range > 0 && withinDistance(distanceSquared, range));
+                case Compact -> false;
+                case Automatic -> inspected || !crowded;
+            };
+        }
+    }
+
+    // Different enter/exit thresholds keep labels from changing on every boundary crossing.
+    static final class LabelCrowdState {
+        static final int ENTER = 8;
+        private static final int EXIT = 5;
+        private boolean crowded;
+
+        boolean update(int onScreen) {
+            if (onScreen >= ENTER) crowded = true;
+            else if (onScreen <= EXIT) crowded = false;
+            return crowded;
+        }
+
+        void clear() {
+            crowded = false;
+        }
+    }
+
+    private final LabelCrowdState labelCrowd = new LabelCrowdState();
+    private ClientLevel labelCrowdLevel;
+    private final Vector3d labelCrowdProjection = new Vector3d();
+
+    record LastSeen(EntityType<?> type, String name, AABB box, long seenAt) {}
     private record LastSeenEdge(double x, double y, double dx, double dy) {}
 
     // Motion review
@@ -2739,8 +3029,33 @@ public class ESP extends Module {
     }
 
     @Override
+    public long getWidgetRevision() {
+        long revision = super.getWidgetRevision();
+        if (liveBrowser.get()) revision |= 1L << 1;
+        if (watchEnabled.get()) revision |= 1L << 2;
+        if (rosterEnabled.get()) revision |= 1L << 3;
+        if (groupsEnabled.get()) revision |= 1L << 4;
+        if (dropsEnabled.get()) revision |= 1L << 5;
+        if (activityEnabled.get()) revision |= 1L << 6;
+        if (framesEnabled.get()) revision |= 1L << 7;
+        if (projectileMonitor.get()) revision |= 1L << 8;
+        if (projectileMonitor.get() && projectileForecast.get()) revision |= 1L << 9;
+        if (gearEnabled.get()) revision |= 1L << 10;
+        if (effectsCatalogEnabled.get()) revision |= 1L << 11;
+        if (linkExplorer.get()) revision |= 1L << 12;
+        if (reviewEnabled.get()) revision |= 1L << 13;
+        return revision;
+    }
+
+    @Override
     public WWidget getWidget(GuiTheme theme) {
         WVerticalList list = theme.verticalList();
+        list.add(theme.label("Player Glow selects players and Glow, removes the ESP range limit, and hides the radar."));
+        list.add(theme.button("Set Up Player Glow")).widget().action = this::setupPlayerGlow;
+        addPlayerEspInspection(theme, list);
+        list.add(theme.label("Player radar: 256 blocks horizontally, all heights, players only."));
+        list.add(theme.label("Shows received players; the lowest displayed player gets a depth marker."));
+        list.add(theme.button("Set Up Player Radar")).widget().action = this::setupPlayerRadar;
         if (liveBrowser.get()) addLiveBrowser(theme, list);
         if (watchEnabled.get()) addWatchBrowser(theme, list);
         if (rosterEnabled.get()) addRosterBrowser(theme, list);
@@ -2749,6 +3064,7 @@ public class ESP extends Module {
         if (activityEnabled.get()) addActivityBrowser(theme, list);
         if (framesEnabled.get()) addFrameBrowser(theme, list);
         if (projectileMonitor.get()) addProjectileBrowser(theme, list);
+        if (projectileMonitor.get() && projectileForecast.get()) addForecastBrowser(theme, list);
         if (gearEnabled.get()) addGearBrowser(theme, list);
         if (effectsCatalogEnabled.get()) addEffectCatalogBrowser(theme, list);
         if (linkExplorer.get()) addLinkBrowser(theme, list);
@@ -2775,9 +3091,135 @@ public class ESP extends Module {
         return list;
     }
 
+    private record PlayerInspection(Player player, double distanceSquared) {}
+
+    private void addPlayerEspInspection(GuiTheme theme, WVerticalList list) {
+        WTable results = list.add(theme.table()).widget();
+        results.add(theme.label("Inspect player ESP settings for players in the current render list."));
+        String[] report = {null};
+        ClientLevel[] inspectedLevel = {null};
+        var controls = list.add(theme.horizontalList()).widget();
+        controls.add(theme.button("Inspect player ESP")).widget().action = () -> {
+            report[0] = null;
+            inspectedLevel[0] = null;
+            results.clear();
+            if (mc.level == null || mc.player == null) {
+                results.add(theme.label("Join a world to inspect players."));
+                return;
+            }
+
+            ClientLevel level = mc.level;
+            Vec3 camera = mc.gameRenderer.mainCamera().position();
+            Comparator<PlayerInspection> nearest = Comparator.comparingDouble(PlayerInspection::distanceSquared)
+                .thenComparingInt(row -> row.player().getId());
+            PriorityQueue<PlayerInspection> players = new PriorityQueue<>(nearest.reversed());
+            int total = 0;
+            for (Entity entity : level.entitiesForRendering()) {
+                if (!(entity instanceof Player player) || player.isRemoved()) continue;
+                double distance = player.distanceToSqr(camera);
+                if (!Double.isFinite(distance) || distance < 0) distance = Double.POSITIVE_INFINITY;
+                PlayerInspection row = new PlayerInspection(player, distance);
+                total++;
+                if (players.size() < 64) players.add(row);
+                else if (nearest.compare(row, players.peek()) < 0) {
+                    players.poll();
+                    players.add(row);
+                }
+            }
+            List<PlayerInspection> rows = new ArrayList<>(players);
+            rows.sort(nearest);
+
+            String header = "ESP " + (isActive() ? "on" : "off") + " · mode " + mode.get()
+                + " · players in render list: " + total;
+            StringBuilder text = new StringBuilder("Player ESP inspection (snapshot)\n").append(header).append('\n');
+            results.add(theme.label(header));
+            results.row();
+            if (!isActive()) {
+                results.add(theme.label("Enable ESP to render these players."));
+                results.row();
+                text.append("ESP is disabled.\n");
+            }
+            if (mode.get() != Mode.Glow) {
+                results.add(theme.label("Glow mode is not selected."));
+                results.row();
+                text.append("Glow mode is not selected.\n");
+            }
+            if (total > rows.size()) {
+                String note = "Showing the nearest " + rows.size() + " players.";
+                results.add(theme.label(note));
+                results.row();
+                text.append(note).append('\n');
+            }
+            if (rows.isEmpty()) {
+                results.add(theme.label("No players in the current render list."));
+                results.row();
+                text.append("No players in the current render list.\n");
+            }
+            for (PlayerInspection row : rows) {
+                String distance = Double.isFinite(row.distanceSquared())
+                    ? Math.round(Math.sqrt(row.distanceSquared())) + "m" : "distance unknown";
+                String line = row.player().getName().getString() + " · " + distance + " · " + playerEspStatus(row.player());
+                results.add(theme.label(line));
+                results.row();
+                text.append(line).append('\n');
+            }
+            String limitation = "Eligibility only; rendering and server tracking are not verified.";
+            results.add(theme.label(limitation));
+            text.append(limitation).append('\n');
+            report[0] = text.toString();
+            inspectedLevel[0] = level;
+        };
+        controls.add(theme.button("Copy player ESP inspection")).widget().action = () -> {
+            if (report[0] == null || inspectedLevel[0] != mc.level || mc.level == null) {
+                warning("Inspect players in the current world first.");
+                return;
+            }
+            mc.keyboardHandler.setClipboard(report[0]);
+            info("Copied player ESP inspection, including player names.");
+        };
+    }
+
+    private String playerEspStatus(Player player) {
+        if (shouldSkip(player)) {
+            if (!inLiveRange(player)) return "outside ESP render range";
+            if (player == mc.player && ignoreSelf.get()) return "self is ignored";
+            if (player == mc.getCameraEntity() && mc.options.getCameraType().isFirstPerson()) return "first-person camera entity";
+            if (!entities.get().contains(player.getType())) return "player type not selected";
+            return "excluded by ESP settings";
+        }
+        Color color = getColor(player);
+        if (color == null) return "no ESP color (check fade distance)";
+        if (color.a == 0) return "ESP color is transparent";
+        return "eligible for ESP";
+    }
+
+    private void setupPlayerGlow() {
+        var selected = new java.util.HashSet<>(entities.get());
+        selected.add(EntityTypes.PLAYER);
+        entities.set(selected);
+        mode.set(Mode.Glow);
+        liveRenderRange.set(0);
+        softGlow.set(true);
+        radar.set(false);
+        clearRadar();
+    }
+
+    private void setupPlayerRadar() {
+        var selected = new java.util.HashSet<>(entities.get());
+        selected.add(EntityTypes.PLAYER);
+        entities.set(selected);
+        radarRange.set(256);
+        radarHeight.set(0);
+        radarPlayersOnly.set(true);
+        radarDepthSummary.set(true);
+        radar.set(true);
+        clearRadar();
+    }
+
     public enum LiveKind { All, Players, Living, Other }
     public enum LiveOrder { Nearest, Farthest, Name, LowestHealth }
     public enum RadarOrientation { HeadingUp, NorthUp }
+    public enum RadarStyle { Modern, Classic }
     public enum PanelCorner { Left, Right }
 
     private record LiveRow(int entityId, UUID uuid, String name, String type, BlockPos pos, double distanceSquared,
@@ -3074,6 +3516,8 @@ public class ESP extends Module {
     }
 
     private void clearEntityState() {
+        labelCrowd.clear();
+        labelCrowdLevel = null;
         clearMotionReview();
         clearEffectCatalog();
         clearLinkExplorer();
@@ -3085,6 +3529,8 @@ public class ESP extends Module {
         clearEntityGroups();
         clearRoster();
         clearWatch();
+        watchAnchor = null;
+        watchAnchorLevel = null;
         clearFocus();
         clearRadar();
         lastSeenEntities.clear();
@@ -3140,6 +3586,10 @@ public class ESP extends Module {
 
     @EventHandler
     private void onTick(TickEvent.Post event) {
+        if (!showsEntityLabels() || liveLabelDetail.get() != LabelDetail.Automatic) {
+            labelCrowd.clear();
+            labelCrowdLevel = null;
+        }
         updateMotionReview();
         if (focus != null && focusedEntity() == null) clearFocus();
         refreshRadar();
@@ -3158,10 +3608,8 @@ public class ESP extends Module {
             lastSeenLevel = mc.level;
         }
         if (!lastSeen.get()) lastSeenEntities.clear();
-        else if (lastSeenSeconds.get() > 0) {
-            long cutoff = System.nanoTime() - lastSeenSeconds.get() * 1_000_000_000L;
-            lastSeenEntities.values().removeIf(entry -> entry.seenAt() < cutoff);
-        }
+        else if (lastSeenSeconds.get() > 0)
+            expireLastSeen(lastSeenEntities, System.nanoTime(), lastSeenSeconds.get() * 1_000_000_000L);
         if (!motionTrails.get() || mc.level == null || mc.player == null) {
             motionHistory.clear();
             return;
@@ -3188,7 +3636,18 @@ public class ESP extends Module {
         motionSelection.clear();
     }
 
+    static void expireLastSeen(LinkedHashMap<UUID, LastSeen> sightings, long now, long lifetime) {
+        if (lifetime <= 0) return;
+        // Observations use putLast, so newer updates follow all older entries.
+        var entries = sightings.values().iterator();
+        while (entries.hasNext()) {
+            if (now - entries.next().seenAt() < lifetime) break;
+            entries.remove();
+        }
+    }
+
     public enum WatchKind { Players, Hostile, Living, All }
+    public enum WatchOrigin { Player, Fixed }
     enum WatchTransition { Arrived, Departed }
 
     /**
@@ -3205,7 +3664,7 @@ public class ESP extends Module {
 
     record WatchEvent(WatchTransition transition, WatchObservation observation, long tick) {}
 
-    record WatchConfig(WatchKind kind, boolean selectedOnly, boolean ignoreFriends, int selectedHash, int radius,
+    record WatchConfig(WatchKind kind, WatchOrigin origin, boolean selectedOnly, boolean ignoreFriends, int selectedHash, int radius,
                        int buffer, int vertical, boolean reportExisting, boolean departures) {}
 
     static final class WatchTrack {
@@ -3367,6 +3826,8 @@ public class ESP extends Module {
 
     private final WatchTracker watcher = new WatchTracker();
     private ClientLevel watchLevel;
+    private ClientLevel watchAnchorLevel;
+    private Vec3 watchAnchor;
     private WatchConfig watchConfig;
     private int watchTicksUntilScan;
     private long watchTick;
@@ -3384,17 +3845,26 @@ public class ESP extends Module {
     }
 
     private WatchConfig currentWatchConfig() {
-        return new WatchConfig(watchKind.get(), watchSelected.get(), watchIgnoreFriends.get(),
+        return new WatchConfig(watchKind.get(), watchOrigin.get(), watchSelected.get(), watchIgnoreFriends.get(),
             watchSelected.get() ? entities.get().hashCode() : 0, watchRadius.get(), watchBuffer.get(),
             watchVertical.get(), watchInitial.get(), watchDepartures.get());
     }
 
     private void updateWatch() {
+        if (watchAnchorLevel != null && watchAnchorLevel != mc.level) {
+            watchAnchorLevel = null;
+            watchAnchor = null;
+        }
         if (!watchEnabled.get() || mc.level == null || mc.player == null) {
             if (watchLevel != null) clearWatch();
             return;
         }
 
+        Vec3 origin = resolveWatchOrigin(watchOrigin.get(), mc.player.position(), watchAnchor, watchAnchorLevel == mc.level);
+        if (origin == null) {
+            if (watchLevel != null) clearWatch();
+            return;
+        }
         WatchConfig config = currentWatchConfig();
         if (watchLevel != mc.level || !config.equals(watchConfig)) {
             clearWatch();
@@ -3407,7 +3877,6 @@ public class ESP extends Module {
         watchTicksUntilScan = Math.max(1, watchInterval.get());
         watcher.begin(config.radius(), config.buffer(), config.vertical(), config.reportExisting(),
             config.departures(), watchHistorySize.get(), watchTick);
-        Vec3 origin = mc.player.position();
         for (Entity entity : watchLevel.entitiesForRendering()) {
             if (!watchEligible(entity, config)) continue;
             double dx = entity.getX() - origin.x;
@@ -3425,6 +3894,63 @@ public class ESP extends Module {
         }
         watcher.end();
         notifyWatchArrivals();
+    }
+
+    static Vec3 resolveWatchOrigin(WatchOrigin mode, Vec3 player, Vec3 anchor, boolean anchorInWorld) {
+        Vec3 origin = mode == WatchOrigin.Player ? player : anchorInWorld ? anchor : null;
+        return origin != null && Double.isFinite(origin.x) && Double.isFinite(origin.y) && Double.isFinite(origin.z) ? origin : null;
+    }
+
+    static double watchMarkerDistanceSquared(WatchOrigin mode, Vec3 anchor, boolean anchorInWorld, Vec3 camera) {
+        if (mode != WatchOrigin.Fixed || camera == null || !Double.isFinite(camera.x)
+            || !Double.isFinite(camera.y) || !Double.isFinite(camera.z)) return Double.NaN;
+        Vec3 origin = resolveWatchOrigin(mode, null, anchor, anchorInWorld);
+        if (origin == null) return Double.NaN;
+        double distance = origin.distanceToSqr(camera);
+        // Avoid placing a marker over the crosshair while standing at the point.
+        return Double.isFinite(distance) && distance > 4 ? distance : Double.NaN;
+    }
+
+    private final Vector3d watchMarkerProjection = new Vector3d();
+    private final Vector3d watchMarkerLabel = new Vector3d();
+    private final Vector2d watchMarkerAnchor = new Vector2d();
+    private final Vector2d watchMarkerDirection = new Vector2d();
+    private final WorldMarkerLabelLayout watchMarkerLayout = new WorldMarkerLabelLayout();
+    private final Color watchMarkerColor = new Color(230, 197, 117, 220);
+
+    @EventHandler
+    private void onWatchPointMarker(Render2DEvent event) {
+        if (!watchEnabled.get() || !watchPointMarker.get() || !showUtilityHud()) return;
+        Vec3 camera = mc.gameRenderer.mainCamera().position();
+        double distance = watchMarkerDistanceSquared(watchOrigin.get(), watchAnchor, watchAnchorLevel == mc.level, camera);
+        if (!Double.isFinite(distance)) return;
+
+        double x = watchAnchor.x, y = watchAnchor.y, z = watchAnchor.z;
+        boolean projected = NametagUtils.projectHudPoint(x, y, z, watchMarkerProjection);
+        boolean edge = NametagUtils.to2DPointEdge(projected, watchMarkerProjection, x, y, z, 16,
+            watchMarkerAnchor, watchMarkerDirection);
+        var window = mc.getWindow();
+        double scale = window.calculateScale(1, false);
+        if (edge) {
+            HotbarBounds hotbar = hotbarBounds();
+            if (hotbar != null) hotbar.move(watchMarkerAnchor, watchMarkerDirection);
+            Renderer2D.COLOR.begin();
+            HorizonMarker.arrow(watchMarkerAnchor.x, watchMarkerAnchor.y, watchMarkerDirection.x, watchMarkerDirection.y, watchMarkerColor);
+            Renderer2D.COLOR.render();
+            watchMarkerLabel.set((watchMarkerAnchor.x - watchMarkerDirection.x * 18) * scale,
+                (watchMarkerAnchor.y - watchMarkerDirection.y * 18) * scale, 0);
+        } else {
+            if (!projected || watchMarkerProjection.x < 0 || watchMarkerProjection.x > window.getWidth() / scale
+                || watchMarkerProjection.y < 0 || watchMarkerProjection.y > window.getHeight() / scale) return;
+            drawFocusDiamond(watchMarkerProjection.x, watchMarkerProjection.y, watchMarkerColor);
+            watchMarkerLabel.set(watchMarkerProjection.x * scale,
+                Math.max(watchMarkerProjection.y * scale - 8 * scale, 18 * window.getGuiScale()), 0);
+        }
+        watchMarkerLayout.clear();
+        WorldMarkerHudSpace.reserve(watchMarkerLayout, event.graphics);
+        reserveUtilityHud(watchMarkerLayout, event);
+        WorldMarkerLabel.drawScreen(event.graphics, watchMarkerLabel,
+            HorizonMarker.describe("Watch point", Math.sqrt(distance), y - camera.y, 1), watchMarkerColor, watchMarkerLayout);
     }
 
     private boolean watchEligible(Entity entity, WatchConfig config) {
@@ -3473,6 +3999,21 @@ public class ESP extends Module {
         list.add(theme.label("Proximity Events (observed positions)"));
         WTable table = list.add(theme.table()).widget();
         WatchMenu menu = new WatchMenu();
+        var originControls = list.add(theme.horizontalList()).widget();
+        originControls.add(theme.button("Mark watch point here")).widget().action = () -> {
+            if (mc.level == null || mc.player == null) {
+                warning("Enter a world before marking a watch point.");
+                return;
+            }
+            watchAnchor = mc.player.position();
+            watchAnchorLevel = mc.level;
+            boolean fixed = watchOrigin.get() == WatchOrigin.Fixed;
+            if (fixed) clearWatch();
+            menu.page = 0;
+            fillWatchBrowser(theme, table, menu);
+            if (fixed) info("Marked watch point at %s. Existing proximity events were cleared.", mc.player.blockPosition().toShortString());
+            else info("Marked watch point at %s. Choose Fixed as the watch origin to use it.", mc.player.blockPosition().toShortString());
+        };
         var controls = list.add(theme.horizontalList()).widget();
         controls.add(theme.button("Previous")).widget().action = () -> {
             menu.page = Math.max(0, menu.page - 1);
@@ -3493,11 +4034,23 @@ public class ESP extends Module {
 
     private void fillWatchBrowser(GuiTheme theme, WTable table, WatchMenu menu) {
         table.clear();
-        if (!isActive() || !watchEnabled.get() || watchLevel != mc.level || mc.player == null) {
+        if (watchOrigin.get() == WatchOrigin.Fixed && (watchAnchor == null || watchAnchorLevel != mc.level)) {
+            table.add(theme.label("Mark a watch point in this world to start the fixed watch."));
+            return;
+        }
+        if (!isActive() || !watchEnabled.get() || mc.player == null) {
             table.add(theme.label("Enable Proximity Watch while in a world."));
             return;
         }
+        if (watchLevel != mc.level) {
+            table.add(theme.label("Waiting for a watch sample. Refresh events shortly."));
+            return;
+        }
         ClientLevel level = watchLevel;
+        if (watchAnchor != null && watchAnchorLevel == mc.level) {
+            table.add(theme.label("Marked watch point: " + BlockPos.containing(watchAnchor).toShortString() + " · loaded entities only"));
+            table.row();
+        }
         List<WatchEvent> events = watcher.recent();
         int size = watchPageSize.get();
         int pages = Math.max(1, (events.size() + size - 1) / size);
@@ -3607,7 +4160,8 @@ public class ESP extends Module {
         drawPanel(event, panel, accent);
         int x = panel.x() + 6;
         int width = panel.width() - 12;
-        drawHudText(event, "WATCH · " + watcher.count() + " nearby" + (watcher.overflow() > 0 ? " +" : ""),
+        drawHudText(event, "WATCH · " + watcher.count() + (watchOrigin.get() == WatchOrigin.Fixed ? " at point" : " nearby")
+                + (watcher.overflow() > 0 ? " +" : ""),
             x, panel.y() + 5, width, accent);
         WatchEvent latest = watcher.latest();
         if (latest == null) {
@@ -4570,6 +5124,7 @@ public class ESP extends Module {
 
     public enum DropOrder { Nearest, Name, Count }
     public enum DropGroupMode { Item, ItemAndName }
+    public enum DropOrigin { Player, Camera }
 
     record DropPoint(UUID uuid, int entityId, String itemId, String name, int count,
                      double x, double y, double z, double minX, double minY, double minZ,
@@ -4610,6 +5165,19 @@ public class ESP extends Module {
     static boolean dropInRange(double distanceSquared, double height, int range, int vertical) {
         return Double.isFinite(height) && withinDistance(distanceSquared, range)
             && (vertical == 0 || Math.abs(height) <= vertical);
+    }
+
+    static boolean dropFinderInRange(double distanceSquared, double height, int range, int minimumDistance, int vertical) {
+        return dropInRange(distanceSquared, height, range, vertical)
+            && distanceSquared >= (double) minimumDistance * minimumDistance;
+    }
+
+    static boolean dropMatchesCurrent(String observedId, String itemId, String name, int count,
+                                      double distanceSquared, double height, DropConfig config, String[] terms) {
+        return observedId != null && observedId.equals(itemId) && config != null
+            && count > 0 && count >= config.minimumCount()
+            && dropFinderInRange(distanceSquared, height, config.range(), config.minimumDistance(), config.height())
+            && matchesDropTerms(name, itemId, terms);
     }
 
     /**
@@ -4701,14 +5269,31 @@ public class ESP extends Module {
         }
     }
 
-    record DropConfig(List<net.minecraft.world.item.Item> items, String search, int range, int height,
-                      int minimumCount, int sampleLimit) {}
+    record DropConfig(List<net.minecraft.world.item.Item> items, String search, int range, int minimumDistance, int height,
+                      int minimumCount, int sampleLimit, DropOrigin origin) {}
 
     record DropSnapshot(ClientLevel level, DropConfig config, List<DropPoint> points,
-                        int eligible, long tick) {
+                        int eligible, long tick, String[] terms) {
         boolean truncated() {
             return eligible > points.size();
         }
+    }
+
+    static boolean sameSampledDrop(DropPoint sampled, DropPoint current) {
+        return sampled != null && current != null && sampled.uuid() != null
+            && sampled.uuid().equals(current.uuid()) && sampled.entityId() == current.entityId()
+            && sampled.itemId() != null && sampled.itemId().equals(current.itemId());
+    }
+
+    /** Recheck only the bounded sample; newly matching drops wait for the next scan. */
+    static List<DropPoint> refreshSampledDrops(List<DropPoint> sampled, Function<DropPoint, DropPoint> resolver) {
+        List<DropPoint> live = new ArrayList<>(sampled.size());
+        for (DropPoint point : sampled) {
+            if (point == null) continue;
+            DropPoint current = resolver.apply(point);
+            if (sameSampledDrop(point, current) && current.valid()) live.add(current);
+        }
+        return live;
     }
 
     private final PriorityQueue<DropPoint> dropCandidates = new PriorityQueue<>(DROP_NEAREST.reversed());
@@ -4740,8 +5325,18 @@ public class ESP extends Module {
     }
 
     private DropConfig currentDropConfig() {
-        return new DropConfig(List.copyOf(dropsItems.get()), dropsSearch.get(), dropsRange.get(),
-            dropsHeight.get(), dropsMinimumCount.get(), dropsSampleLimit.get());
+        return new DropConfig(List.copyOf(dropsItems.get()), dropsSearch.get(), dropsRange.get(), dropsMinimumDistance.get(),
+            dropsHeight.get(), dropsMinimumCount.get(), dropsSampleLimit.get(), dropsOrigin.get());
+    }
+
+    static Vec3 dropOrigin(DropOrigin origin, Vec3 player, Vec3 camera) {
+        if (origin == DropOrigin.Camera && camera != null
+            && Double.isFinite(camera.x) && Double.isFinite(camera.y) && Double.isFinite(camera.z)) return camera;
+        return player;
+    }
+
+    private Vec3 dropOrigin(DropConfig config) {
+        return dropOrigin(config.origin(), mc.player.position(), mc.gameRenderer.mainCamera().position());
     }
 
     private void updateDropFinder() {
@@ -4771,7 +5366,7 @@ public class ESP extends Module {
 
     private void sampleDroppedItems(DropConfig config) {
         dropCandidates.clear();
-        Vec3 origin = mc.player.position();
+        Vec3 origin = dropOrigin(config);
         String[] terms = searchTerms(config.search());
         java.util.Set<net.minecraft.world.item.Item> selected = new java.util.HashSet<>(config.items());
         int limit = Math.clamp(config.sampleLimit(), 1, 256);
@@ -4783,18 +5378,19 @@ public class ESP extends Module {
             if (!selected.isEmpty() && !selected.contains(stack.getItem())) continue;
             double distance = entity.distanceToSqr(origin);
             double height = entity.getY() - origin.y;
-            if (!dropInRange(distance, height, config.range(), config.height())) continue;
+            if (!dropFinderInRange(distance, height, config.range(), config.minimumDistance(), config.height())) continue;
             var key = BuiltInRegistries.ITEM.getKey(stack.getItem());
             if (key == null) continue;
             String itemId = key.toString();
-            String name = watchSafeText(stack.getHoverName().getString());
-            if (!matchesDropTerms(name, itemId, terms)) continue;
+            String name = terms.length == 0 ? null : watchSafeText(stack.getHoverName().getString());
+            if (name != null && !matchesDropTerms(name, itemId, terms)) continue;
             eligible++;
             if (dropCandidates.size() >= limit) {
                 DropPoint last = dropCandidates.element();
                 int cmp = Double.compare(distance, last.distanceSquared());
                 if (cmp > 0 || cmp == 0 && entity.getUUID().compareTo(last.uuid()) >= 0) continue;
             }
+            if (name == null) name = watchSafeText(stack.getHoverName().getString());
             DropPoint point = observeDrop(itemEntity, stack, itemId, name, distance);
             if (!point.valid()) continue;
             if (dropCandidates.size() >= limit) dropCandidates.remove();
@@ -4805,7 +5401,7 @@ public class ESP extends Module {
         dropCandidates.clear();
         dropHistory.update(points, dropTick, dropsHistory.get(), dropsHistoryLimit.get(), dropsHistorySeconds.get() * 20L);
         notifyDropSampleArrivals(dropArrivals.observe(points));
-        dropSnapshot = new DropSnapshot(dropLevel, config, List.copyOf(points), eligible, dropTick);
+        dropSnapshot = new DropSnapshot(dropLevel, config, List.copyOf(points), eligible, dropTick, terms);
     }
 
     private static DropPoint observeDrop(net.minecraft.world.entity.item.ItemEntity entity, ItemStack stack,
@@ -4823,15 +5419,21 @@ public class ESP extends Module {
             && Math.max(0, dropTick - snapshot.tick()) <= Math.max(40L, dropsInterval.get() * 2L);
     }
 
-    private net.minecraft.world.entity.item.ItemEntity resolveDrop(ClientLevel level, DropPoint point) {
-        if (level == null || level != mc.level || level != dropLevel || point == null) return null;
+    private net.minecraft.world.entity.item.ItemEntity resolveDrop(DropSnapshot snapshot, DropPoint point) {
+        if (snapshot == null || mc.player == null || snapshot.level() == null
+            || snapshot.level() != mc.level || snapshot.level() != dropLevel || point == null) return null;
+        ClientLevel level = snapshot.level();
         Entity entity = level.getEntity(point.entityId());
         if (!(entity instanceof net.minecraft.world.entity.item.ItemEntity item) || !isInspectable(entity)
             || !point.uuid().equals(entity.getUUID())) return null;
         ItemStack stack = item.getItem();
         if (stack.isEmpty()) return null;
         var key = BuiltInRegistries.ITEM.getKey(stack.getItem());
-        return key != null && point.itemId().equals(key.toString()) ? item : null;
+        if (key == null) return null;
+        String name = snapshot.terms().length == 0 ? "" : watchSafeText(stack.getHoverName().getString());
+        Vec3 origin = dropOrigin(snapshot.config());
+        return dropMatchesCurrent(point.itemId(), key.toString(), name, stack.getCount(),
+            entity.distanceToSqr(origin), entity.getY() - origin.y, snapshot.config(), snapshot.terms()) ? item : null;
     }
 
     private List<DropPoint> orderedDropPoints(List<DropPoint> source, Vec3 origin) {
@@ -4845,6 +5447,34 @@ public class ESP extends Module {
             case Count -> Comparator.comparingInt(DropPoint::count).reversed().thenComparing(nearest);
         });
         return points;
+    }
+
+    record DropRenderEntry(net.minecraft.world.entity.item.ItemEntity entity, UUID uuid,
+                           double distanceSquared, String name, int count) {}
+
+    static void orderDropRenderEntries(List<DropRenderEntry> entries, DropOrder order) {
+        Comparator<DropRenderEntry> nearest = Comparator.comparingDouble(DropRenderEntry::distanceSquared)
+            .thenComparing(DropRenderEntry::uuid);
+        entries.sort(switch (order) {
+            case Nearest -> nearest;
+            case Name -> Comparator.comparing(DropRenderEntry::name, String.CASE_INSENSITIVE_ORDER).thenComparing(nearest);
+            case Count -> Comparator.comparingInt(DropRenderEntry::count).reversed().thenComparing(nearest);
+        });
+    }
+
+    /** Refresh only the bounded sample, so marker priority follows current positions and stacks. */
+    private List<DropRenderEntry> liveDropRenderEntries(DropSnapshot snapshot, Vec3 origin) {
+        DropOrder order = dropsOrder.get();
+        List<DropRenderEntry> entries = new ArrayList<>(snapshot.points().size());
+        for (DropPoint point : snapshot.points()) {
+            var entity = resolveDrop(snapshot, point);
+            if (entity == null) continue;
+            ItemStack stack = entity.getItem();
+            String name = order == DropOrder.Name ? watchSafeText(stack.getHoverName().getString()) : "";
+            entries.add(new DropRenderEntry(entity, point.uuid(), entity.distanceToSqr(origin), name, stack.getCount()));
+        }
+        orderDropRenderEntries(entries, order);
+        return entries;
     }
 
     private List<DropGroup> orderedDropGroups(List<DropPoint> points, Vec3 origin) {
@@ -4954,8 +5584,15 @@ public class ESP extends Module {
             table.add(theme.label("Enable Dropped Item Finder in a world and wait for a scan."));
             return;
         }
-        Vec3 origin = mc.player.position();
-        List<DropPoint> points = orderedDropPoints(snapshot.points(), origin);
+        Vec3 origin = dropOrigin(snapshot.config());
+        List<DropPoint> points = menu.mode == DropViewMode.Earlier ? List.of()
+            : orderedDropPoints(refreshSampledDrops(snapshot.points(), point -> {
+                var item = resolveDrop(snapshot, point);
+                if (item == null) return null;
+                ItemStack stack = item.getItem();
+                return observeDrop(item, stack, point.itemId(), watchSafeText(stack.getHoverName().getString()),
+                    item.distanceToSqr(origin));
+            }), origin);
         List<DropGroup> groups = menu.mode == DropViewMode.Summary ? orderedDropGroups(points, origin) : List.of();
         List<DropEarlier> earlier = menu.mode == DropViewMode.Earlier ? dropHistory.recent() : List.of();
         int total = switch (menu.mode) {
@@ -4971,6 +5608,11 @@ public class ESP extends Module {
         table.add(theme.label(snapshot.points().size() + "/" + snapshot.eligible() + " matching drops sampled"
             + " · " + rosterAge(Math.max(0, dropTick - snapshot.tick())) + " ago"));
         table.row();
+        if (menu.mode != DropViewMode.Earlier) {
+            table.add(theme.label(points.size() + "/" + snapshot.points().size()
+                + " sampled stacks still match · refresh for changes"));
+            table.row();
+        }
         if (snapshot.truncated()) {
             table.add(theme.label("Sample limit reached; counts and results are incomplete."));
             table.row();
@@ -4989,17 +5631,17 @@ public class ESP extends Module {
         int end = Math.min(total, start + perPage);
         for (int i = start; i < end; i++) {
             switch (menu.mode) {
-                case Stacks -> addDropStackRow(theme, table, snapshot, points.get(i));
+                case Stacks -> addDropStackRow(theme, table, snapshot, points.get(i), origin);
                 case Summary -> addDropGroupRow(theme, table, snapshot, groups.get(i));
                 case Earlier -> addDropEarlierRow(theme, table, menu, snapshot.level(), earlier.get(i));
             }
         }
     }
 
-    private void addDropStackRow(GuiTheme theme, WTable table, DropSnapshot snapshot, DropPoint point) {
-        table.add(theme.label(point.name() + " × " + point.count() + " · " + dropDistance(point)));
+    private void addDropStackRow(GuiTheme theme, WTable table, DropSnapshot snapshot, DropPoint point, Vec3 origin) {
+        table.add(theme.label(point.name() + " × " + point.count() + " · " + dropDistance(point, origin)));
         table.row();
-        table.add(theme.label(point.itemId() + " · sampled " + rosterAge(Math.max(0, dropTick - snapshot.tick())) + " ago"));
+        table.add(theme.label(point.itemId() + " · live at refresh · scan " + rosterAge(Math.max(0, dropTick - snapshot.tick())) + " ago"));
         table.row();
         var actions = table.add(theme.horizontalList()).widget();
         actions.add(theme.button("Focus if loaded")).widget().action = () -> focusDrop(snapshot, point);
@@ -5038,8 +5680,7 @@ public class ESP extends Module {
         table.row();
     }
 
-    private String dropDistance(DropPoint point) {
-        Vec3 origin = mc.player.position();
+    private String dropDistance(DropPoint point, Vec3 origin) {
         return distanceText(point.distanceSquared(origin.x, origin.y, origin.z));
     }
 
@@ -5056,7 +5697,9 @@ public class ESP extends Module {
 
     private boolean dropActionCurrent(DropSnapshot snapshot, DropPoint point, DropEarlier earlier) {
         if (earlier != null) return earlier.point() == point && dropEarlierCurrent(dropLevel, earlier);
-        return dropSnapshotCurrent(snapshot) && snapshot.points().contains(point);
+        if (!dropSnapshotCurrent(snapshot)) return false;
+        for (DropPoint sampled : snapshot.points()) if (sameSampledDrop(sampled, point)) return true;
+        return false;
     }
 
     private void focusDrop(DropSnapshot snapshot, DropPoint point) {
@@ -5064,9 +5707,9 @@ public class ESP extends Module {
             warning("That item observation expired. Refresh the list.");
             return;
         }
-        Entity entity = resolveDrop(snapshot.level(), point);
+        Entity entity = resolveDrop(snapshot, point);
         if (entity == null) {
-            warning("That item is no longer loaded.");
+            warning("That item is no longer loaded or no longer matches the filters.");
             return;
         }
         if (focus != null && focus.level() == mc.level && focus.uuid().equals(entity.getUUID())) {
@@ -5080,10 +5723,11 @@ public class ESP extends Module {
         if (!dropSnapshotCurrent(snapshot)) return null;
         DropPoint nearest = null;
         double best = Double.POSITIVE_INFINITY;
-        Vec3 origin = mc.player.position();
+        Vec3 origin = dropOrigin(snapshot.config());
         for (DropPoint point : group.stacks()) {
-            Entity entity = resolveDrop(snapshot.level(), point);
-            if (entity == null) continue;
+            var entity = resolveDrop(snapshot, point);
+            if (entity == null || (dropsGrouping.get() == DropGroupMode.ItemAndName
+                && !group.key().displayName().equals(watchSafeText(entity.getItem().getHoverName().getString())))) continue;
             double distance = entity.distanceToSqr(origin);
             if (distance < best) {
                 best = distance;
@@ -5095,25 +5739,25 @@ public class ESP extends Module {
 
     private void focusNearestDrop(DropSnapshot snapshot, DropGroup group) {
         DropPoint point = nearestLoadedDrop(snapshot, group);
-        if (point == null) warning("No item in that summary is currently loaded. Refresh the list.");
+        if (point == null) warning("No item in that summary is currently loaded and matching. Refresh the list.");
         else focusDrop(snapshot, point);
     }
 
     private void copyNearestDrop(DropSnapshot snapshot, DropGroup group) {
         DropPoint point = nearestLoadedDrop(snapshot, group);
-        if (point == null) warning("No item in that summary is currently loaded. Refresh the list.");
+        if (point == null) warning("No item in that summary is currently loaded and matching. Refresh the list.");
         else copyDrop(snapshot, point, null);
     }
 
     private void saveNearestDrop(DropSnapshot snapshot, DropGroup group) {
         DropPoint point = nearestLoadedDrop(snapshot, group);
-        if (point == null) warning("No item in that summary is currently loaded. Refresh the list.");
+        if (point == null) warning("No item in that summary is currently loaded and matching. Refresh the list.");
         else saveDropWaypoint(snapshot, point, null);
     }
 
-    private BlockPos dropActionPosition(DropPoint point, DropEarlier earlier) {
+    private BlockPos dropActionPosition(DropSnapshot snapshot, DropPoint point, DropEarlier earlier) {
         if (earlier != null) return BlockPos.containing(point.x(), point.y(), point.z());
-        Entity current = resolveDrop(dropLevel, point);
+        Entity current = resolveDrop(snapshot, point);
         return current == null ? null : current.blockPosition();
     }
 
@@ -5122,9 +5766,9 @@ public class ESP extends Module {
             warning("That item observation expired. Refresh the list.");
             return;
         }
-        BlockPos pos = dropActionPosition(point, earlier);
+        BlockPos pos = dropActionPosition(snapshot, point, earlier);
         if (pos == null) {
-            warning("That item is no longer loaded.");
+            warning("That item is no longer loaded or no longer matches the filters.");
             return;
         }
         String state = earlier == null ? "current observation" : "earlier observation; current position unknown";
@@ -5143,9 +5787,9 @@ public class ESP extends Module {
             warning("This dimension is not supported by saved waypoints.");
             return;
         }
-        BlockPos pos = dropActionPosition(point, earlier);
+        BlockPos pos = dropActionPosition(snapshot, point, earlier);
         if (pos == null) {
-            warning("That item is no longer loaded.");
+            warning("That item is no longer loaded or no longer matches the filters.");
             return;
         }
         String name = earlier == null ? "Observed drop" : "Earlier drop observation";
@@ -5168,12 +5812,11 @@ public class ESP extends Module {
         if (!dropsBoxes.get() || !dropSnapshotCurrent(snapshot)) return;
         Color color = dropsColor.get();
         if (color.a == 0) return;
-        List<DropPoint> points = orderedDropPoints(snapshot.points(), mc.player.position());
+        List<DropRenderEntry> entries = liveDropRenderEntries(snapshot, dropOrigin(snapshot.config()));
         int drawn = 0;
-        for (DropPoint point : points) {
+        for (DropRenderEntry entry : entries) {
             if (drawn >= dropsDisplayLimit.get()) break;
-            Entity entity = resolveDrop(snapshot.level(), point);
-            if (entity == null) continue;
+            Entity entity = entry.entity();
             double dx = Mth.lerp(event.tickDelta, entity.xOld, entity.getX()) - entity.getX();
             double dy = Mth.lerp(event.tickDelta, entity.yOld, entity.getY()) - entity.getY();
             double dz = Mth.lerp(event.tickDelta, entity.zOld, entity.getZ()) - entity.getZ();
@@ -5192,35 +5835,28 @@ public class ESP extends Module {
         dropLabelLayout.clear();
         WorldMarkerHudSpace.reserve(dropLabelLayout, event.graphics);
         reserveUtilityHud(dropLabelLayout, event);
-        List<DropPoint> points = orderedDropPoints(snapshot.points(), mc.player.position());
+        Vec3 origin = dropOrigin(snapshot.config());
+        List<DropRenderEntry> entries = liveDropRenderEntries(snapshot, origin);
         HotbarBounds hotbar = dropsEdges.get() ? hotbarBounds() : null;
         double scale = mc.getWindow().calculateScale(1, false);
-        int drawn = 0;
+        int limit = dropsDisplayLimit.get();
+        boolean prioritize = dropsPrioritizeOnScreen.get() && dropsEdges.get();
         dropLabelBatch.begin(event.graphics);
-        for (DropPoint point : points) {
-            if (drawn >= dropsDisplayLimit.get()) break;
-            var entity = resolveDrop(snapshot.level(), point);
-            if (entity == null) continue;
-            double x = Mth.lerp(event.tickDelta, entity.xOld, entity.getX());
-            double y = Mth.lerp(event.tickDelta, entity.yOld, entity.getY()) + entity.getBbHeight() + 0.2;
-            double z = Mth.lerp(event.tickDelta, entity.zOld, entity.getZ());
-            ItemStack stack = entity.getItem();
-            String label = watchSafeText(stack.getHoverName().getString()) + " × " + stack.getCount()
-                + " · " + distanceText(entity.distanceToSqr(mc.player.position()));
-            addDropLabel(x, y, z, label, false, scale, hotbar);
-            drawn++;
+        int drawn = drawLiveDropLabels(entries, event.tickDelta, scale, hotbar, limit,
+            prioritize ? DropLabelPass.OnScreen : DropLabelPass.All);
+        if (prioritize && drawn < limit) {
+            drawn += drawLiveDropLabels(entries, event.tickDelta, scale, hotbar, limit - drawn, DropLabelPass.Edge);
         }
         if (dropsHistory.get()) {
             for (DropEarlier earlier : dropHistory.recent()) {
-                if (drawn >= dropsDisplayLimit.get()) break;
+                if (drawn >= limit) break;
                 DropPoint point = earlier.point();
-                String label = "Earlier · " + point.name() + " × " + point.count() + " · "
-                    + rosterAge(Math.max(0, dropTick - earlier.observedTick())) + " ago";
-                addDropLabel(point.x(), point.maxY() + 0.2, point.z(), label, true, scale, hotbar);
-                drawn++;
+                String compact = "Earlier · " + point.name() + " × " + point.count();
+                String label = compact + " · " + rosterAge(Math.max(0, dropTick - earlier.observedTick())) + " ago";
+                if (addDropLabel(point.x(), point.maxY() + 0.2, point.z(), label, compact, true, scale, hotbar, DropLabelPass.All)) drawn++;
             }
         }
-        dropLabelBatch.end(event.graphics);
+        dropLabelBatch.end(event.graphics, true);
         if (dropEdgeHints.isEmpty()) return;
         Renderer2D.COLOR.begin();
         for (DropEdge hint : dropEdgeHints) {
@@ -5230,24 +5866,62 @@ public class ESP extends Module {
         Renderer2D.COLOR.render();
     }
 
-    private void addDropLabel(double x, double y, double z, String label, boolean earlier, double scale,
-                              HotbarBounds hotbar) {
-        boolean projected = NametagUtils.projectHudPoint(x, y, z, dropProjection);
-        boolean edge = dropsEdges.get() && NametagUtils.to2DPointEdge(projected, dropProjection,
-            x, y, z, 12, dropEdgeAnchor, dropEdgeDirection);
-        if (edge) {
-            if (hotbar != null) hotbar.move(dropEdgeAnchor, dropEdgeDirection);
-            dropEdgeHints.add(new DropEdge(dropEdgeAnchor.x, dropEdgeAnchor.y,
-                dropEdgeDirection.x, dropEdgeDirection.y, earlier));
-            dropLabelPosition.set((dropEdgeAnchor.x - dropEdgeDirection.x * 16) * scale,
-                (dropEdgeAnchor.y - dropEdgeDirection.y * 16) * scale, 0);
-        } else {
-            if (!projected) return;
-            dropLabelPosition.set(x, y, z);
+    enum DropLabelPass {
+        All, OnScreen, Edge;
+
+        boolean accepts(boolean projected, boolean edge) {
+            return edge ? this != OnScreen : projected && this != Edge;
         }
-        dropLabelBatch.add(dropLabelPosition, label, earlier ? dropsOldColor.get() : dropsColor.get(), dropLabelLayout, edge);
     }
 
+    private int drawLiveDropLabels(List<DropRenderEntry> entries, float tickDelta, double scale,
+                                   HotbarBounds hotbar, int limit, DropLabelPass pass) {
+        int drawn = 0;
+        for (DropRenderEntry entry : entries) {
+            if (drawn >= limit) break;
+            var entity = entry.entity();
+            double x = Mth.lerp(tickDelta, entity.xOld, entity.getX());
+            double y = Mth.lerp(tickDelta, entity.yOld, entity.getY()) + entity.getBbHeight() + 0.2;
+            double z = Mth.lerp(tickDelta, entity.zOld, entity.getZ());
+            if (!projectDropLabel(x, y, z, scale, hotbar, pass)) continue;
+            ItemStack stack = entity.getItem();
+            String compact = watchSafeText(stack.getHoverName().getString()) + " × " + stack.getCount();
+            String label = compact + " · " + distanceText(entry.distanceSquared());
+            if (queueDropLabel(label, compact, false)) drawn++;
+        }
+        return drawn;
+    }
+
+    private boolean addDropLabel(double x, double y, double z, String label, String compact, boolean earlier,
+                                 double scale, HotbarBounds hotbar, DropLabelPass pass) {
+        return projectDropLabel(x, y, z, scale, hotbar, pass) && queueDropLabel(label, compact, earlier);
+    }
+
+    private boolean dropLabelAtEdge;
+
+    private boolean projectDropLabel(double x, double y, double z, double scale, HotbarBounds hotbar, DropLabelPass pass) {
+        boolean projected = NametagUtils.projectHudPoint(x, y, z, dropProjection);
+        dropLabelAtEdge = dropsEdges.get() && NametagUtils.to2DPointEdge(projected, dropProjection,
+            x, y, z, 12, dropEdgeAnchor, dropEdgeDirection);
+        if (!pass.accepts(projected, dropLabelAtEdge)) return false;
+        if (dropLabelAtEdge) {
+            if (hotbar != null) hotbar.move(dropEdgeAnchor, dropEdgeDirection);
+            dropLabelPosition.set((dropEdgeAnchor.x - dropEdgeDirection.x * 16) * scale,
+                (dropEdgeAnchor.y - dropEdgeDirection.y * 16) * scale, 0);
+        } else dropLabelPosition.set(x, y, z);
+        return true;
+    }
+
+    private boolean queueDropLabel(String label, String compact, boolean earlier) {
+        if (dropLabelAtEdge) {
+            dropEdgeHints.add(new DropEdge(dropEdgeAnchor.x, dropEdgeAnchor.y,
+                dropEdgeDirection.x, dropEdgeDirection.y, earlier));
+        }
+        int previousLabels = dropLabelBatch.size();
+        dropLabelBatch.add(dropLabelPosition, label, compact, earlier ? dropsOldColor.get() : dropsColor.get(),
+            dropLabelLayout, dropLabelAtEdge);
+        return dropLabelAtEdge || dropLabelBatch.size() > previousLabels;
+    }
 
     enum ActivityKind { Health, Absorption, MainHand, OffHand, Head, Chest, Legs, Feet }
 
@@ -6251,6 +6925,195 @@ public class ESP extends Module {
 
     record ProjectileTrailPoint(double x, double y, double z, long tick) {}
 
+    enum ForecastOutcome {
+        PlayerContact,
+        BlockContact,
+        OtherEntityContact,
+        Horizon,
+        Unknown
+    }
+
+    public enum ForecastOrder { Nearest, Closing }
+
+    record ForecastConfig(int ticks, int limit, boolean ignoreOwn, boolean paths, ForecastOrder order, int alertWithin) {
+        ForecastConfig {
+            ticks = Math.clamp(ticks, 2, 40);
+            limit = Math.clamp(limit, 1, 16);
+            if (order == null) order = ForecastOrder.Closing;
+            alertWithin = Math.clamp(alertWithin, 1, 40);
+        }
+    }
+
+    record ForecastPath(ProjectilePoint projectile, ForecastOutcome outcome, int ticks,
+                        Vec3 endpoint, List<Vec3> points) {
+        ForecastPath {
+            points = List.copyOf(points);
+        }
+
+        boolean valid() {
+            if (projectile == null || !projectile.valid() || outcome == null || ticks < 0 || endpoint == null
+                || !finiteForecastPoint(endpoint)) return false;
+            for (Vec3 point : points) if (!finiteForecastPoint(point)) return false;
+            return true;
+        }
+
+        boolean predictsContact() {
+            return outcome == ForecastOutcome.PlayerContact;
+        }
+    }
+
+    record ForecastSnapshot(ClientLevel level, ForecastConfig config, long tick, List<ForecastPath> paths,
+                            int considered, int unavailable, int eligible, boolean truncated) {
+        ForecastSnapshot {
+            paths = List.copyOf(paths);
+        }
+
+        int contacts() {
+            int count = 0;
+            for (ForecastPath path : paths) if (path.predictsContact()) count++;
+            return count;
+        }
+
+        int unknown() {
+            int count = unavailable;
+            for (ForecastPath path : paths) {
+                if (path.outcome() == ForecastOutcome.Unknown) count++;
+            }
+            return count;
+        }
+
+        boolean incomplete() {
+            return truncated || unknown() > 0;
+        }
+
+        ForecastPath earliestContact() {
+            ForecastPath best = null;
+            for (ForecastPath path : paths) {
+                if (!path.predictsContact()) continue;
+                if (best == null || forecastCompare(path, best) < 0) best = path;
+            }
+            return best;
+        }
+    }
+
+    record ForecastEvent(UUID uuid, int entityId, String type, String owner, Vec3 position,
+                         int estimatedTicks, long observedTick) {
+        boolean valid() {
+            return uuid != null && type != null && owner != null && finiteForecastPoint(position)
+                && estimatedTicks > 0 && observedTick >= 0;
+        }
+    }
+
+    /** Stores forecast changes, never inferred hits or departures. */
+    static final class ForecastJournal {
+        private static final int MAX_TRACKED = 128;
+        private static final int MAX_EVENTS = 64;
+        private static final long FORGET_AFTER_TICKS = 200;
+
+        private record Seen(int entityId, long tick) {}
+
+        private final LinkedHashMap<UUID, Seen> seen = new LinkedHashMap<>();
+        private final java.util.ArrayDeque<ForecastEvent> events = new java.util.ArrayDeque<>();
+        private int newContacts;
+
+        void observe(List<ForecastPath> paths, long tick, int alertWithin) {
+            newContacts = 0;
+            if (tick < 0 || paths == null) return;
+            seen.entrySet().removeIf(entry -> tick - entry.getValue().tick() >= FORGET_AFTER_TICKS
+                || tick < entry.getValue().tick());
+            java.util.Set<UUID> current = new java.util.HashSet<>();
+            for (ForecastPath path : paths) {
+                if (path == null || !path.valid()) continue;
+                ProjectilePoint point = path.projectile();
+                if (!current.add(point.uuid())) continue;
+                boolean inAlertRange = path.predictsContact() && path.ticks() <= alertWithin;
+                if (!inAlertRange) {
+                    Seen old = seen.get(point.uuid());
+                    if (path.outcome() != ForecastOutcome.Unknown && old != null && old.entityId() == point.entityId()) {
+                        seen.remove(point.uuid());
+                    }
+                    continue;
+                }
+                Seen old = seen.remove(point.uuid());
+                boolean first = old == null || old.entityId() != point.entityId();
+                seen.put(point.uuid(), new Seen(point.entityId(), tick));
+                if (!first) continue;
+                ForecastEvent event = new ForecastEvent(point.uuid(), point.entityId(), point.type(), point.owner(),
+                    new Vec3(point.x(), point.y(), point.z()), path.ticks(), tick);
+                if (!event.valid()) continue;
+                events.addLast(event);
+                newContacts++;
+                while (events.size() > MAX_EVENTS) events.removeFirst();
+            }
+            while (seen.size() > MAX_TRACKED) seen.remove(seen.keySet().iterator().next());
+        }
+
+        int newContacts() {
+            return newContacts;
+        }
+
+        List<ForecastEvent> recent() {
+            return List.copyOf(events.reversed());
+        }
+
+        void clearEvents() {
+            events.clear();
+        }
+
+        void clear() {
+            seen.clear();
+            events.clear();
+            newContacts = 0;
+        }
+    }
+
+    static boolean finiteForecastPoint(Vec3 point) {
+        return point != null && Double.isFinite(point.x) && Double.isFinite(point.y) && Double.isFinite(point.z);
+    }
+
+    static int forecastCompare(ForecastPath first, ForecastPath second) {
+        int ticks = Integer.compare(first.ticks(), second.ticks());
+        if (ticks != 0) return ticks;
+        int distance = Double.compare(first.projectile().distanceSquared(), second.projectile().distanceSquared());
+        return distance != 0 ? distance : first.projectile().uuid().compareTo(second.projectile().uuid());
+    }
+
+    static List<ProjectilePoint> forecastCandidates(List<ProjectilePoint> source, ForecastConfig config) {
+        List<ProjectilePoint> candidates = new ArrayList<>();
+        for (ProjectilePoint point : source) {
+            if (point == null || !point.valid() || config.ignoreOwn() && point.ownerSelf()) continue;
+            candidates.add(point);
+        }
+        Comparator<ProjectilePoint> nearest = Comparator.comparingDouble(ProjectilePoint::distanceSquared)
+            .thenComparing(ProjectilePoint::uuid);
+        Comparator<ProjectilePoint> order = config.order() == ForecastOrder.Closing
+            ? Comparator.comparingDouble(ProjectilePoint::closingSpeed).reversed().thenComparing(nearest) : nearest;
+        candidates.sort(order);
+        return candidates;
+    }
+
+    static String forecastOutcomeText(ForecastPath path) {
+        return switch (path.outcome()) {
+            case PlayerContact -> "Possible contact in " + path.ticks() + " ticks";
+            case BlockContact -> "Path reached a block at " + path.ticks() + " ticks";
+            case OtherEntityContact -> "Path reached another entity at " + path.ticks() + " ticks";
+            case Horizon -> "No contact simulated in " + path.ticks() + " ticks";
+            case Unknown -> "Forecast stopped with incomplete information";
+        };
+    }
+
+    static String forecastSummary(ForecastSnapshot snapshot) {
+        ForecastPath contact = snapshot.earliestContact();
+        if (contact != null) {
+            return "Possible " + contact.projectile().type() + " contact in " + contact.ticks() + " ticks";
+        }
+        if (snapshot.considered() == 0) return snapshot.truncated()
+            ? "No projectiles selected · partial sample" : "No projectiles selected";
+        if (snapshot.unknown() >= snapshot.considered()) return "No complete paths available";
+        if (snapshot.incomplete()) return "No contact found · partial results";
+        return "No contact in checked paths";
+    }
+
     /**
      * Velocity is reported as relative closing speed, not an impact prediction.
      * Gravity, collisions, corrections, and future player movement remain unknown.
@@ -6373,6 +7236,8 @@ public class ESP extends Module {
     private final PriorityQueue<ProjectilePoint> projectileCandidates = new PriorityQueue<>(PROJECTILE_NEAREST.reversed());
     private final ProjectileTrailStore projectileTrailStore = new ProjectileTrailStore();
     private final ProjectileArrivals projectileArrivals = new ProjectileArrivals();
+    private final ProjectileEntitySimulator forecastSimulator = new ProjectileEntitySimulator();
+    private final ForecastJournal forecastJournal = new ForecastJournal();
     private final WorldMarkerLabelLayout projectileLabelLayout = new WorldMarkerLabelLayout();
     private final WorldMarkerLabel.CondensedBatch projectileLabelBatch = new WorldMarkerLabel.CondensedBatch();
     private final Vector3d projectileLabelPosition = new Vector3d();
@@ -6383,6 +7248,9 @@ public class ESP extends Module {
     private final Color projectileTrailColor = new Color();
     private ClientLevel projectileLevel;
     private ProjectileSnapshot projectileSnapshot;
+    private ForecastSnapshot forecastSnapshot;
+    private boolean forecastAlertSent;
+    private long forecastLastAlert;
     private long projectileTick;
     private int projectileUntilScan;
     private boolean projectileAlertSent;
@@ -6395,6 +7263,7 @@ public class ESP extends Module {
         projectileEdgeHints.clear();
         projectileLevel = null;
         projectileSnapshot = null;
+        clearProjectileForecast();
         projectileTick = 0;
         projectileUntilScan = 0;
         projectileAlertSent = false;
@@ -6404,6 +7273,18 @@ public class ESP extends Module {
     private ProjectileConfig currentProjectileConfig() {
         return new ProjectileConfig(projectileRange.get(), projectileHeight.get(), projectileSearch.get(),
             projectileOwnerFilter.get(), projectileOnlyClosing.get(), projectileLimit.get());
+    }
+
+    private ForecastConfig currentForecastConfig() {
+        return new ForecastConfig(forecastTicks.get(), forecastLimit.get(), forecastIgnoreOwn.get(),
+            forecastPaths.get(), forecastOrder.get(), forecastAlertWithin.get());
+    }
+
+    private void clearProjectileForecast() {
+        forecastSnapshot = null;
+        forecastJournal.clear();
+        forecastAlertSent = false;
+        forecastLastAlert = 0;
     }
 
     private void updateProjectileMonitor() {
@@ -6423,6 +7304,13 @@ public class ESP extends Module {
             projectileSnapshot = null;
             projectileUntilScan = 0;
             projectileAlertSent = false;
+            clearProjectileForecast();
+        }
+        if (!projectileForecast.get()) {
+            if (forecastSnapshot != null) clearProjectileForecast();
+        } else if (forecastSnapshot != null && !forecastSnapshot.config().equals(currentForecastConfig())) {
+            clearProjectileForecast();
+            projectileUntilScan = 0;
         }
         if (!projectileTrails.get()) projectileTrailStore.clear();
         else projectileTrailStore.prune(projectileTick, projectileTrailSeconds.get() * 20L);
@@ -6475,6 +7363,94 @@ public class ESP extends Module {
         if (projectileTrails.get()) projectileTrailStore.update(points, projectileTick, projectileTrailSeconds.get() * 20L);
         notifyProjectileArrivals(projectileArrivals.observe(points));
         projectileSnapshot = new ProjectileSnapshot(projectileLevel, config, List.copyOf(points), eligible, projectileTick);
+        if (projectileForecast.get()) updateProjectileForecast(projectileSnapshot);
+    }
+
+    /** Simulates a bounded selection from the monitor's already filtered, nearest-first sample. */
+    private void updateProjectileForecast(ProjectileSnapshot source) {
+        ForecastConfig config = currentForecastConfig();
+        List<ForecastPath> paths = new ArrayList<>();
+        int eligible = 0;
+        int considered = 0;
+        int unavailable = 0;
+        List<ProjectilePoint> candidates = forecastCandidates(source.points(), config);
+        eligible = candidates.size();
+        for (ProjectilePoint point : candidates) {
+            if (considered >= config.limit()) continue;
+            considered++;
+            var projectile = resolveProjectile(source.level(), point);
+            ForecastPath path = simulateProjectileForecast(projectile, point, config);
+            if (path == null) unavailable++;
+            else paths.add(path);
+        }
+        forecastSnapshot = new ForecastSnapshot(source.level(), config, source.tick(), paths,
+            considered, unavailable, eligible, source.truncated() || eligible > considered);
+        forecastJournal.observe(paths, projectileTick, config.alertWithin());
+        notifyForecastContacts(forecastJournal.newContacts());
+    }
+
+    private ForecastPath simulateProjectileForecast(net.minecraft.world.entity.projectile.Projectile projectile,
+                                                     ProjectilePoint point, ForecastConfig config) {
+        if (projectile == null) return null;
+        Vec3 velocity = projectile.getDeltaMovement();
+        if (!finiteForecastPoint(velocity) || velocity.lengthSqr() < 1.0e-10) return null;
+        if (!forecastSimulator.set(projectile)) return null;
+        Vec3 current = new Vec3(forecastSimulator.pos.x, forecastSimulator.pos.y, forecastSimulator.pos.z);
+        if (!finiteForecastPoint(current)) return null;
+        List<Vec3> points = new ArrayList<>();
+        if (config.paths()) points.add(current);
+        for (int tick = 1; tick <= config.ticks(); tick++) {
+            SimulationStep step = forecastSimulator.tick();
+            Vec3 next = new Vec3(forecastSimulator.pos.x, forecastSimulator.pos.y, forecastSimulator.pos.z);
+            if (!finiteForecastPoint(next) || next.y < mc.level.getMinY()
+                || !mc.level.getChunkSource().hasChunk(Mth.floor(next.x) >> 4, Mth.floor(next.z) >> 4)) {
+                return new ForecastPath(point, ForecastOutcome.Unknown, tick, current, points);
+            }
+            current = next;
+            if (config.paths()) points.add(current);
+            ForecastOutcome outcome = forecastStepOutcome(step);
+            if (outcome != null) return new ForecastPath(point, outcome, tick, current, points);
+        }
+        return new ForecastPath(point, ForecastOutcome.Horizon, config.ticks(), current, points);
+    }
+
+    private ForecastOutcome forecastStepOutcome(SimulationStep step) {
+        for (HitResult hit : step.hitResults) {
+            if (hit instanceof EntityHitResult entityHit) {
+                return entityHit.getEntity() == mc.player ? ForecastOutcome.PlayerContact : ForecastOutcome.OtherEntityContact;
+            }
+            if (hit instanceof BlockHitResult && hit.getType() == HitResult.Type.BLOCK) return ForecastOutcome.BlockContact;
+        }
+        return step.shouldStop ? ForecastOutcome.Unknown : null;
+    }
+
+    private void notifyForecastContacts(int count) {
+        if (count == 0 || (!forecastChat.get() && !forecastSound.get())) return;
+        if (forecastAlertSent && projectileTick - forecastLastAlert < forecastCooldown.get() * 20L) return;
+        forecastAlertSent = true;
+        forecastLastAlert = projectileTick;
+        if (forecastChat.get()) warning("%d projectile %s simulated to reach your current position; estimate only.",
+            count, count == 1 ? "is" : "are");
+        if (forecastSound.get()) {
+            mc.getSoundManager().play(net.minecraft.client.resources.sounds.SimpleSoundInstance.forUI(
+                net.minecraft.sounds.SoundEvents.NOTE_BLOCK_CHIME, 0.8f, 0.6f));
+        }
+    }
+
+    private boolean forecastSnapshotCurrent(ForecastSnapshot snapshot) {
+        return projectileForecast.get() && projectileSnapshotCurrent(projectileSnapshot) && snapshot != null
+            && snapshot.level() == mc.level && snapshot.config().equals(currentForecastConfig())
+            && snapshot.tick() == projectileSnapshot.tick()
+            && projectileTick >= snapshot.tick()
+            && projectileTick - snapshot.tick() <= Math.max(2, Math.min(10, projectileInterval.get() * 2));
+    }
+
+    private ForecastPath forecastFor(ProjectilePoint point) {
+        if (!forecastSnapshotCurrent(forecastSnapshot)) return null;
+        for (ForecastPath path : forecastSnapshot.paths()) {
+            if (path.projectile().uuid().equals(point.uuid()) && path.projectile().entityId() == point.entityId()) return path;
+        }
+        return null;
     }
 
     private void notifyProjectileArrivals(int arrivals) {
@@ -6517,6 +7493,151 @@ public class ESP extends Module {
 
     private static final class ProjectileMenu {
         int page;
+    }
+
+    private static final class ForecastMenu {
+        int page;
+        boolean history;
+    }
+
+    private void addForecastBrowser(GuiTheme theme, WVerticalList list) {
+        list.add(theme.label("Projectile forecast (estimated)"));
+        WTable table = list.add(theme.table()).widget();
+        ForecastMenu menu = new ForecastMenu();
+        var controls = list.add(theme.horizontalList()).widget();
+        controls.add(theme.button("Previous")).widget().action = () -> {
+            menu.page = Math.max(0, menu.page - 1);
+            fillForecastBrowser(theme, table, menu);
+        };
+        controls.add(theme.button("Next")).widget().action = () -> {
+            menu.page++;
+            fillForecastBrowser(theme, table, menu);
+        };
+        controls.add(theme.button("Paths / history")).widget().action = () -> {
+            menu.history = !menu.history;
+            menu.page = 0;
+            fillForecastBrowser(theme, table, menu);
+        };
+        controls.add(theme.button("Refresh view")).widget().action = () -> fillForecastBrowser(theme, table, menu);
+        controls.add(theme.button("Clear history")).widget().action = () -> {
+            forecastJournal.clearEvents();
+            fillForecastBrowser(theme, table, menu);
+        };
+        controls.add(theme.button("Copy CSV")).widget().action = () -> copyForecastReport(menu.history);
+        fillForecastBrowser(theme, table, menu);
+    }
+
+    private void fillForecastBrowser(GuiTheme theme, WTable table, ForecastMenu menu) {
+        table.clear();
+        if (menu.history) {
+            fillForecastHistory(theme, table, menu);
+            return;
+        }
+        ForecastSnapshot snapshot = forecastSnapshot;
+        if (!forecastSnapshotCurrent(snapshot)) {
+            table.add(theme.label("Waiting for a current projectile forecast."));
+            return;
+        }
+        List<ForecastPath> paths = new ArrayList<>(snapshot.paths());
+        paths.sort(Comparator.comparing((ForecastPath path) -> !path.predictsContact())
+            .thenComparing(ESP::forecastCompare));
+        int perPage = Math.max(1, projectilePageSize.get());
+        int pages = Math.max(1, (paths.size() + perPage - 1) / perPage);
+        menu.page = Math.clamp(menu.page, 0, pages - 1);
+        table.add(theme.label("Simulated " + paths.size() + "/" + snapshot.considered() + " selected · "
+            + snapshot.unknown() + " incomplete · page " + (menu.page + 1) + "/" + pages));
+        table.row();
+        table.add(theme.label("Estimates use your current position and loaded terrain; movement can change the result."));
+        table.row();
+        if (snapshot.truncated()) {
+            table.add(theme.label("Partial sample: other projectiles were not checked."));
+            table.row();
+        }
+        if (paths.isEmpty()) {
+            table.add(theme.label(snapshot.considered() == 0 ? "No eligible projectiles in the sample."
+                : "No selected projectiles could be simulated."));
+            return;
+        }
+        int end = Math.min(paths.size(), (menu.page + 1) * perPage);
+        for (int i = menu.page * perPage; i < end; i++) {
+            ForecastPath path = paths.get(i);
+            ProjectilePoint point = path.projectile();
+            table.add(theme.label(point.type() + " · " + point.owner() + " · " + projectileDistance(point)));
+            table.row();
+            table.add(theme.label(forecastOutcomeText(path) + " · "
+                + rosterAge(Math.max(0, projectileTick - snapshot.tick())) + " ago"));
+            table.row();
+            table.add(theme.button("Focus if still loaded")).widget().action = () -> {
+                if (!forecastSnapshotCurrent(snapshot)) {
+                    warning("That forecast expired. Refresh the view.");
+                    return;
+                }
+                focusProjectile(projectileSnapshot, point);
+            };
+            table.row();
+        }
+    }
+
+    private void fillForecastHistory(GuiTheme theme, WTable table, ForecastMenu menu) {
+        List<ForecastEvent> events = forecastJournal.recent();
+        int perPage = Math.max(1, projectilePageSize.get());
+        int pages = Math.max(1, (events.size() + perPage - 1) / perPage);
+        menu.page = Math.clamp(menu.page, 0, pages - 1);
+        table.add(theme.label("Forecast history · " + events.size() + " events · page " + (menu.page + 1) + "/" + pages));
+        table.row();
+        table.add(theme.label("History records contacts within the alert threshold, not confirmed hits."));
+        table.row();
+        if (events.isEmpty()) {
+            table.add(theme.label("No possible contacts recorded in this world."));
+            return;
+        }
+        int end = Math.min(events.size(), (menu.page + 1) * perPage);
+        for (int i = menu.page * perPage; i < end; i++) {
+            ForecastEvent event = events.get(i);
+            table.add(theme.label(event.type() + " · " + event.owner() + " · "
+                + rosterAge(Math.max(0, projectileTick - event.observedTick())) + " ago"));
+            table.row();
+            table.add(theme.label("Possible contact was " + event.estimatedTicks() + " ticks away at the scan."));
+            table.row();
+        }
+    }
+
+    private void copyForecastReport(boolean history) {
+        ForecastSnapshot snapshot = forecastSnapshot;
+        if (!forecastSnapshotCurrent(snapshot)) {
+            warning("No current forecast is available. Wait for a scan and refresh the view.");
+            return;
+        }
+        String dimension = snapshot.level().dimension().identifier().toString();
+        ObservationCsv report = history
+            ? buildForecastHistoryReport(forecastJournal.recent(), dimension, projectileTick)
+            : buildForecastReport(snapshot, dimension, projectileTick);
+        copyObservationReport(report, history ? "forecast history" : "forecast");
+    }
+
+    static ObservationCsv buildForecastReport(ForecastSnapshot snapshot, String dimension, long currentTick) {
+        ObservationCsv report = new ObservationCsv("dimension", "scan_age_ticks", "partial_sample", "selected",
+            "unavailable", "projectile_uuid", "projectile_type", "owner", "outcome", "estimate_ticks",
+            "observed_x", "observed_y", "observed_z", "endpoint_x", "endpoint_y", "endpoint_z");
+        for (ForecastPath path : snapshot.paths()) {
+            ProjectilePoint point = path.projectile();
+            Vec3 endpoint = path.endpoint();
+            report.add(dimension, Math.max(0, currentTick - snapshot.tick()), snapshot.truncated(),
+                snapshot.considered(), snapshot.unavailable(), point.uuid(), point.type(), point.owner(), path.outcome(),
+                path.ticks(), point.x(), point.y(), point.z(), endpoint.x, endpoint.y, endpoint.z);
+        }
+        return report;
+    }
+
+    static ObservationCsv buildForecastHistoryReport(List<ForecastEvent> events, String dimension, long currentTick) {
+        ObservationCsv report = new ObservationCsv("dimension", "scan_age_ticks", "projectile_uuid", "projectile_type",
+            "owner", "estimate_ticks_at_scan", "observed_x", "observed_y", "observed_z");
+        for (ForecastEvent event : events) {
+            if (event == null || !event.valid()) continue;
+            report.add(dimension, Math.max(0, currentTick - event.observedTick()), event.uuid(), event.type(), event.owner(),
+                event.estimatedTicks(), event.position().x, event.position().y, event.position().z);
+        }
+        return report;
     }
 
     private void addProjectileBrowser(GuiTheme theme, WVerticalList list) {
@@ -6693,6 +7814,21 @@ public class ESP extends Module {
         }
     }
 
+    private void drawForecastPaths(Render3DEvent event) {
+        ForecastSnapshot snapshot = forecastSnapshot;
+        if (!forecastPaths.get() || !forecastSnapshotCurrent(snapshot)) return;
+        Color color = forecastColor.get();
+        if (color.a == 0) return;
+        for (ForecastPath path : snapshot.paths()) {
+            if (!path.predictsContact() || resolveProjectile(snapshot.level(), path.projectile()) == null) continue;
+            Vec3 previous = null;
+            for (Vec3 point : path.points()) {
+                if (previous != null) event.renderer.line(previous.x, previous.y, previous.z, point.x, point.y, point.z, color);
+                previous = point;
+            }
+        }
+    }
+
     @EventHandler
     private void onProjectileLabels(Render2DEvent event) {
         ProjectileSnapshot snapshot = projectileSnapshot;
@@ -6729,6 +7865,8 @@ public class ESP extends Module {
             }
             String label = point.type() + " · " + point.owner() + " · " + projectileDistance(point)
                 + " · " + projectileMotionText(point.closingSpeed());
+            ForecastPath forecast = forecastFor(point);
+            if (forecast != null && forecast.predictsContact()) label += " · possible contact (estimate)";
             projectileLabelBatch.add(projectileLabelPosition, label, color, projectileLabelLayout, edge);
             drawn++;
         }
@@ -8797,6 +9935,8 @@ public class ESP extends Module {
     private static final int PANEL_BORDER = 0xFF526271;
     private static final int PANEL_FG = 0xFFF1F5F9;
     private static final int PANEL_MUTED = 0xFFB6C2CF;
+    private static final int PANEL_WARNING = 0xFFFFC482;
+    private static final int FOCUS_STATUS_HEIGHT = 20;
 
     private boolean showUtilityHud() {
         return mc.level != null && mc.player != null && !mc.gui.hud.isHidden();
@@ -8812,14 +9952,94 @@ public class ESP extends Module {
 
     private HudPanel focusPanel(Render2DEvent event, HudPanel radarPanel) {
         int width = Math.min(event.screenWidth - 2 * PANEL_MARGIN, 206);
-        // Reserve a stable panel height as held items and health change.
-        int height = 38 + (focusCoordinates.get() ? 10 : 0) + (focusEquipment.get() ? 10 : 0);
         if (width < 84) return null;
-        HudPanel panel = new HudPanel((event.screenWidth - width) / 2, PANEL_MARGIN, width, height);
-        if (panel.intersects(radarPanel)) {
-            panel = new HudPanel(panel.x(), radarPanel.bottom() + PANEL_MARGIN, width, height);
+        int height = focusBaseHeight();
+        int expandedHeight = height + (focusLiveStatus.get() ? FOCUS_STATUS_HEIGHT : 0);
+        int x = (event.screenWidth - width) / 2;
+        int bottomLimit = event.screenHeight - 42;
+        // Prefer the full card; on short screens keep the original detail rows if the status rows will not fit.
+        HudPanel panel = placeFocusPanel(x, width, expandedHeight, radarPanel);
+        if (panel.bottom() <= bottomLimit) return panel;
+        if (expandedHeight == height) return null;
+        panel = placeFocusPanel(x, width, height, radarPanel);
+        return panel.bottom() <= bottomLimit ? panel : null;
+    }
+
+    private int focusBaseHeight() {
+        return 38 + (focusCoordinates.get() ? 10 : 0) + (focusEquipment.get() ? 10 : 0);
+    }
+
+    private static HudPanel placeFocusPanel(int x, int width, int height, HudPanel radarPanel) {
+        HudPanel panel = new HudPanel(x, PANEL_MARGIN, width, height);
+        return panel.intersects(radarPanel) ? new HudPanel(x, radarPanel.bottom() + PANEL_MARGIN, width, height) : panel;
+    }
+
+    private HudPanel auraPanel(Render2DEvent event, HudPanel radarPanel, HudPanel focusedPanel,
+                               HudPanel watchPanel, HudPanel activityPanel, HudPanel reviewPanel) {
+        if (!highlightAuraTargets.get() || !auraStatusPanel.get() || !showUtilityHud()
+            || !Modules.get().get(KillAura.class).isActive()) return null;
+        int width = Math.min(206, event.screenWidth - 2 * PANEL_MARGIN);
+        if (width < 84) return null;
+        int y = PANEL_MARGIN;
+        if (radarPanel != null) y = Math.max(y, radarPanel.bottom() + PANEL_MARGIN);
+        if (focusedPanel != null) y = Math.max(y, focusedPanel.bottom() + PANEL_MARGIN);
+        if (watchPanel != null) y = Math.max(y, watchPanel.bottom() + PANEL_MARGIN);
+        if (activityPanel != null) y = Math.max(y, activityPanel.bottom() + PANEL_MARGIN);
+        if (reviewPanel != null) y = Math.max(y, reviewPanel.bottom() + PANEL_MARGIN);
+        return y + 28 <= event.screenHeight - 42
+            ? new HudPanel((event.screenWidth - width) / 2, y, width, 28) : null;
+    }
+
+    private void drawAuraPanel(Render2DEvent event, HudPanel panel) {
+        KillAura aura = Modules.get().get(KillAura.class);
+        Entity target = aura.getTarget();
+        boolean engaged = target != null && aura.getEngagedTargetRank(target) == 1
+            && !target.isRemoved() && mc.level.getEntity(target.getId()) == target;
+        int accent = withAlpha(auraPrimaryColor.get(), 255);
+        drawPanel(event, panel, accent);
+        int x = panel.x() + 6;
+        int width = panel.width() - 12;
+        if (!engaged) {
+            drawHudText(event, "KILL AURA", x, panel.y() + 4, width, accent);
+            drawHudText(event, aura.getCombatStatusText(), x, panel.y() + 14, width, PANEL_MUTED);
+            return;
         }
-        return panel.bottom() <= event.screenHeight - 42 ? panel : null;
+
+        LiveRow row = readLiveRow(target, mc.player.position(), false);
+        drawHudText(event, "AURA · " + row.name(), x, panel.y() + 4, width, accent);
+        String vitality = row.vitality();
+        String distance = distanceText(row.distanceSquared());
+        drawHudText(event, vitality.isEmpty() ? distance : vitality + " · " + distance,
+            x, panel.y() + 14, width, PANEL_FG);
+        if (!vitality.isEmpty()) drawHealthBar(event, panel, row);
+    }
+
+    private HudPanel forecastPanel(Render2DEvent event, HudPanel... existing) {
+        if (!forecastPanel.get() || !forecastSnapshotCurrent(forecastSnapshot) || !showUtilityHud()) return null;
+        int width = Math.min(206, event.screenWidth - 2 * PANEL_MARGIN);
+        if (width < 84) return null;
+        int y = PANEL_MARGIN;
+        for (HudPanel panel : existing) {
+            if (panel != null) y = Math.max(y, panel.bottom() + PANEL_MARGIN);
+        }
+        return y + 38 <= event.screenHeight - 42
+            ? new HudPanel((event.screenWidth - width) / 2, y, width, 38) : null;
+    }
+
+    private void drawForecastPanel(Render2DEvent event, HudPanel panel) {
+        ForecastSnapshot snapshot = forecastSnapshot;
+        ForecastPath contact = snapshot.earliestContact();
+        int accent = withAlpha(forecastColor.get(), 255);
+        drawPanel(event, panel, accent);
+        int x = panel.x() + 6;
+        int width = panel.width() - 12;
+        drawHudText(event, "PROJECTILE FORECAST · ESTIMATE", x, panel.y() + 4, width, accent);
+        String result = forecastSummary(snapshot);
+        drawHudText(event, result, x, panel.y() + 14, width, contact == null ? PANEL_FG : PANEL_WARNING);
+        String coverage = snapshot.paths().size() + " simulated";
+        if (snapshot.unknown() > 0) coverage += " · " + snapshot.unknown() + " incomplete";
+        if (snapshot.truncated()) coverage += " · partial";
+        drawHudText(event, coverage, x, panel.y() + 24, width, PANEL_MUTED);
     }
 
     private void reserveUtilityHud(WorldMarkerLabelLayout layout, Render2DEvent event) {
@@ -8836,6 +10056,10 @@ public class ESP extends Module {
         if (activityPanel != null) activityPanel.reserve(layout, scale);
         HudPanel reviewPanel = motionReviewPanel(event, radarPanel, focusedPanel, watchPanel, activityPanel);
         if (reviewPanel != null) reviewPanel.reserve(layout, scale);
+        HudPanel auraPanel = auraPanel(event, radarPanel, focusedPanel, watchPanel, activityPanel, reviewPanel);
+        if (auraPanel != null) auraPanel.reserve(layout, scale);
+        HudPanel forecastPanel = forecastPanel(event, radarPanel, focusedPanel, watchPanel, activityPanel, reviewPanel, auraPanel);
+        if (forecastPanel != null) forecastPanel.reserve(layout, scale);
     }
 
     @EventHandler
@@ -8852,38 +10076,136 @@ public class ESP extends Module {
         if (activityPanel != null) drawActivityPanel(event, activityPanel);
         HudPanel reviewPanel = motionReviewPanel(event, radarPanel, focusedPanel, watchPanel, activityPanel);
         if (reviewPanel != null) drawMotionReviewPanel(event, reviewPanel);
+        HudPanel auraPanel = auraPanel(event, radarPanel, focusedPanel, watchPanel, activityPanel, reviewPanel);
+        if (auraPanel != null) drawAuraPanel(event, auraPanel);
+        HudPanel forecastPanel = forecastPanel(event, radarPanel, focusedPanel, watchPanel, activityPanel, reviewPanel, auraPanel);
+        if (forecastPanel != null) drawForecastPanel(event, forecastPanel);
         if (!showFocus) return;
         if (focusMarker.get()) drawFocusMarker(event, target);
         if (focusedPanel != null) drawFocusCard(event, focusedPanel, target);
     }
 
     private final Vector3d focusProjection = new Vector3d();
+    private final Vector3d focusBoundsMin = new Vector3d();
+    private final Vector3d focusBoundsMax = new Vector3d();
     private final Vector2d focusAnchor = new Vector2d();
     private final Vector2d focusDirection = new Vector2d();
+    private final FocusFrame focusFrame = new FocusFrame();
+    private final Color focusShadow = new Color(9, 16, 22, 0);
 
     private void drawFocusMarker(Render2DEvent event, Entity entity) {
+        Color color = focusColor.get();
+        if (color.a <= 0) return;
         double x = Mth.lerp(event.tickDelta, entity.xOld, entity.getX());
-        double y = Mth.lerp(event.tickDelta, entity.yOld, entity.getY()) + entity.getBbHeight() + 0.2;
+        double y = Mth.lerp(event.tickDelta, entity.yOld, entity.getY());
         double z = Mth.lerp(event.tickDelta, entity.zOld, entity.getZ());
+
+        if (focusMarkerStyle.get() == FocusMarkerStyle.Brackets) {
+            drawFocusBrackets(entity, x - entity.getX(), y - entity.getY(), z - entity.getZ(), color);
+            return;
+        }
+
+        y += entity.getBbHeight() + 0.2;
         boolean projected = NametagUtils.projectHudPoint(x, y, z, focusProjection);
         boolean edge = NametagUtils.to2DPointEdge(projected, focusProjection, x, y, z, 13, focusAnchor, focusDirection);
-        if (edge && !focusEdge.get() || !edge && !projected) return;
+        if (edge) drawFocusEdge(color);
+        else if (projected) drawFocusDiamond(focusProjection.x, focusProjection.y, color);
+    }
 
-        Color color = focusColor.get();
-        Renderer2D.COLOR.begin();
-        if (edge) {
-            HotbarBounds hotbar = hotbarBounds();
-            if (hotbar != null) hotbar.move(focusAnchor, focusDirection);
-            HorizonMarker.arrow(focusAnchor.x, focusAnchor.y, focusDirection.x, focusDirection.y, color);
-        } else {
-            double px = focusProjection.x;
-            double py = focusProjection.y;
-            Renderer2D.COLOR.line(px - 5, py, px, py - 5, color);
-            Renderer2D.COLOR.line(px, py - 5, px + 5, py, color);
-            Renderer2D.COLOR.line(px + 5, py, px, py + 5, color);
-            Renderer2D.COLOR.line(px, py + 5, px - 5, py, color);
+    private void drawFocusBrackets(Entity entity, double dx, double dy, double dz, Color color) {
+        AABB box = entity.getBoundingBox();
+        boolean projected = NametagUtils.to2DBox(box, dx, dy, dz, focusBoundsMin, focusBoundsMax);
+        var window = mc.getWindow();
+        double scale = window.calculateScale(1, false);
+        if (projected && focusFrame.place(focusBoundsMin.x, focusBoundsMin.y, focusBoundsMax.x, focusBoundsMax.y,
+            window.getWidth() / scale, window.getHeight() / scale)) {
+            if (focusFrame.corners != 0) {
+                // Each stroke gets a dark keyline so the focus color survives bright terrain and a regular ESP halo.
+                Renderer2D.COLOR.begin();
+                renderFocusCorners(focusShadow.a(color.a * 3 / 4), 1.25);
+                renderFocusCorners(color, 0);
+                Renderer2D.COLOR.render();
+            } else if (!focusFrame.coversView) {
+                drawFocusDiamond(focusFrame.anchorX, focusFrame.anchorY, color);
+            }
+        } else if (focusEdge.get() &&
+            NametagUtils.to2DEdge(projected, focusBoundsMin, focusBoundsMax, box, dx, dy, dz, 13, focusAnchor, focusDirection)) {
+            drawFocusEdge(color);
         }
+    }
+
+    private void renderFocusCorners(Color color, double outset) {
+        for (int corner = 0; corner < 4; corner++) {
+            if ((focusFrame.corners & (1 << corner)) == 0) continue;
+            boolean right = (corner & 1) != 0;
+            boolean bottom = (corner & 2) != 0;
+            double x = right ? focusFrame.right : focusFrame.left;
+            double y = bottom ? focusFrame.bottom : focusFrame.top;
+            double stroke = 2;
+            double length = focusFrame.armLength;
+            double left = (right ? x - stroke : x) - outset;
+            double top = (bottom ? y - stroke : y) - outset;
+            double thickness = stroke + 2 * outset;
+            Renderer2D.COLOR.quad((right ? x - length : x) - outset, top, length + 2 * outset, thickness, color);
+            // Stop the vertical arm at the horizontal arm's inner edge to avoid blending twice at the corner.
+            Renderer2D.COLOR.quad(left, bottom ? y - length - outset : top + thickness, thickness, length - stroke, color);
+        }
+    }
+
+    private void drawFocusEdge(Color color) {
+        if (!focusEdge.get()) return;
+        HotbarBounds hotbar = hotbarBounds();
+        if (hotbar != null) hotbar.move(focusAnchor, focusDirection);
+        Renderer2D.COLOR.begin();
+        HorizonMarker.arrow(focusAnchor.x, focusAnchor.y, focusDirection.x, focusDirection.y, color);
         Renderer2D.COLOR.render();
+    }
+
+    private void drawFocusDiamond(double px, double py, Color color) {
+        Renderer2D.COLOR.begin();
+        Renderer2D.COLOR.line(px - 5, py, px, py - 5, color);
+        Renderer2D.COLOR.line(px, py - 5, px + 5, py, color);
+        Renderer2D.COLOR.line(px + 5, py, px, py + 5, color);
+        Renderer2D.COLOR.line(px, py + 5, px - 5, py, color);
+        Renderer2D.COLOR.render();
+    }
+
+    static final class FocusFrame {
+        private static final double INSET = 7;
+        private static final double PADDING = 5;
+        private static final double MIN_SPAN = 22;
+
+        double left, top, right, bottom;
+        double anchorX, anchorY, armLength;
+        int corners;
+        boolean coversView;
+
+        boolean place(double minX, double minY, double maxX, double maxY, double width, double height) {
+            corners = 0;
+            coversView = false;
+            if (!Double.isFinite(minX) || !Double.isFinite(minY) || !Double.isFinite(maxX) || !Double.isFinite(maxY)
+                || !Double.isFinite(width) || !Double.isFinite(height) || width <= 2 * INSET || height <= 2 * INSET
+                || maxX < 0 || maxY < 0 || minX > width || minY > height || minX > maxX || minY > maxY) return false;
+
+            double horizontalPad = Math.max(PADDING, (MIN_SPAN - (maxX - minX)) / 2);
+            double verticalPad = Math.max(PADDING, (MIN_SPAN - (maxY - minY)) / 2);
+            left = minX - horizontalPad;
+            right = maxX + horizontalPad;
+            top = minY - verticalPad;
+            bottom = maxY + verticalPad;
+            armLength = Math.clamp(Math.min(right - left, bottom - top) * 0.22, 4, 18);
+            for (int corner = 0; corner < 4; corner++) {
+                double x = (corner & 1) != 0 ? right : left;
+                double y = (corner & 2) != 0 ? bottom : top;
+                if (x >= INSET && x <= width - INSET && y >= INSET && y <= height - INSET) corners |= 1 << corner;
+            }
+
+            // Never invent corners along the clipped sides. For a visible sliver, put the cue inside the viewport.
+            anchorX = Math.clamp((Math.max(0, minX) + Math.min(width, maxX)) / 2, INSET, width - INSET);
+            anchorY = Math.clamp((Math.max(0, minY) + Math.min(height, maxY)) / 2, INSET, height - INSET);
+            coversView = minX <= INSET && maxX >= width - INSET && minY <= INSET && maxY >= height - INSET;
+            return true;
+        }
     }
 
     private void drawFocusCard(Render2DEvent event, HudPanel panel, Entity entity) {
@@ -8907,6 +10229,12 @@ public class ESP extends Module {
         if (focusEquipment.get()) {
             String equipment = row.equipment();
             drawHudText(event, equipment.isEmpty() ? "No equipment shown" : equipment, x, y, width, PANEL_MUTED);
+            y += 10;
+        }
+        if (focusLiveStatus.get() && panel.height() >= focusBaseHeight() + FOCUS_STATUS_HEIGHT) {
+            ESPFocusStatus status = ESPFocusStatus.read(entity);
+            drawHudText(event, status.activity(), x, y, width, PANEL_MUTED);
+            drawHudText(event, status.hazards(), x, y + 10, width, status.hasHazard() ? PANEL_WARNING : PANEL_MUTED);
         }
         if (!vitality.isEmpty()) drawHealthBar(event, panel, row);
     }
@@ -8952,8 +10280,8 @@ public class ESP extends Module {
         return (alpha << 24) | (color.r << 16) | (color.g << 8) | color.b;
     }
 
-    private record RadarPoint(int id, UUID uuid, double distanceSquared) {}
-    private record RadarConfig(int range, int height, int limit) {}
+    record RadarPoint(int id, UUID uuid, double distanceSquared) {}
+    private record RadarConfig(int range, int height, int limit, boolean playersOnly, boolean lowestPlayer) {}
     private static final Comparator<RadarPoint> RADAR_NEAREST = Comparator
         .comparingDouble(RadarPoint::distanceSquared).thenComparingInt(RadarPoint::id);
     private final PriorityQueue<RadarPoint> radarHeap = new PriorityQueue<>(RADAR_NEAREST.reversed());
@@ -8963,6 +10291,8 @@ public class ESP extends Module {
     private int radarEligible;
     private int radarRefreshTicks;
     private final Vector2d radarOffset = new Vector2d();
+    private Entity radarLowestPlayer;
+    private double radarLowestDelta;
 
     private void clearRadar() {
         radarHeap.clear();
@@ -8971,6 +10301,7 @@ public class ESP extends Module {
         radarConfig = null;
         radarEligible = 0;
         radarRefreshTicks = 0;
+        radarLowestPlayer = null;
     }
 
     private void refreshRadar() {
@@ -8981,24 +10312,36 @@ public class ESP extends Module {
         int range = radarRange.get();
         int height = radarHeight.get();
         int limit = radarLimit.get();
+        boolean playersOnly = radarPlayersOnly.get();
+        boolean lowestPlayer = radarDepthSummary.get();
         if (radarLevel == mc.level && radarConfig != null
             && radarConfig.range() == range && radarConfig.height() == height && radarConfig.limit() == limit
+            && radarConfig.playersOnly() == playersOnly && radarConfig.lowestPlayer() == lowestPlayer
             && --radarRefreshTicks > 0) return;
 
         radarLevel = mc.level;
-        radarConfig = new RadarConfig(range, height, limit);
+        radarConfig = new RadarConfig(range, height, limit, playersOnly, lowestPlayer);
         radarRefreshTicks = 4;
         radarEligible = 0;
         radarHeap.clear();
         Vec3 body = mc.player.position();
+        Entity lowest = null;
+        double lowestDy = Double.POSITIVE_INFINITY, lowestDistance = 0;
         for (Entity entity : radarLevel.entitiesForRendering()) {
-            if (!isInspectable(entity) || !entities.get().contains(entity.getType())) continue;
+            if (!radarAccepts(entity, playersOnly)) continue;
             double dx = entity.getX() - body.x;
             double dz = entity.getZ() - body.z;
             double distance = dx * dx + dz * dz;
-            if (!radarIncludes(distance, entity.getY() - body.y, range, height)) continue;
+            double dy = entity.getY() - body.y;
+            if (!radarIncludes(distance, dy, range, height)) continue;
             radarEligible++;
             int id = entity.getId();
+            if (lowestPlayer && entity instanceof Player
+                && radarBelowBetter(dy, id, lowestDy, lowest == null ? Integer.MAX_VALUE : lowest.getId())) {
+                lowest = entity;
+                lowestDy = dy;
+                lowestDistance = distance;
+            }
             if (radarHeap.size() >= limit) {
                 RadarPoint last = radarHeap.element();
                 int comparison = Double.compare(distance, last.distanceSquared());
@@ -9010,12 +10353,40 @@ public class ESP extends Module {
         radarPoints.clear();
         radarPoints.addAll(radarHeap);
         radarPoints.sort(RADAR_NEAREST);
+        if (lowest != null) prioritizeRadarDepth(radarPoints, new RadarPoint(lowest.getId(), lowest.getUUID(), lowestDistance), limit);
         radarHeap.clear();
     }
 
     static boolean radarIncludes(double distanceSquared, double dy, int range, int height) {
         return Double.isFinite(dy) && withinDistance(distanceSquared, range)
             && (height == 0 || Math.abs(dy) <= height);
+    }
+
+    private boolean radarAccepts(Entity entity, boolean playersOnly) {
+        return isInspectable(entity) && entities.get().contains(entity.getType())
+            && (!playersOnly || entity instanceof Player);
+    }
+
+    static boolean radarBelowBetter(double deltaY, int id, double bestDeltaY, int bestId) {
+        return Double.isFinite(deltaY) && deltaY <= -4
+            && (deltaY < bestDeltaY || deltaY == bestDeltaY && id < bestId);
+    }
+
+    static void prioritizeRadarDepth(List<RadarPoint> points, RadarPoint lowest, int limit) {
+        if (lowest == null || limit <= 0) return;
+        points.removeIf(point -> point.id() == lowest.id() && point.uuid().equals(lowest.uuid()));
+        if (points.size() >= limit) points.removeLast();
+        points.addFirst(lowest);
+    }
+
+    private void considerRadarDepth(RadarFrame frame, Entity entity) {
+        if (!radarDepthSummary.get() || !(entity instanceof Player)) return;
+        double deltaY = frame.dy(entity);
+        int bestId = radarLowestPlayer == null ? Integer.MAX_VALUE : radarLowestPlayer.getId();
+        if (radarBelowBetter(deltaY, entity.getId(), radarLowestDelta, bestId)) {
+            radarLowestPlayer = entity;
+            radarLowestDelta = deltaY;
+        }
     }
 
     static void rotateRadar(double dx, double dz, double sin, double cos, Vector2d output) {
@@ -9044,19 +10415,86 @@ public class ESP extends Module {
         }
     }
 
+    record RadarGeometry(int centerX, int centerY, int radius, int plotTop, int footerTop) {}
+
+    static RadarGeometry radarGeometry(int x, int y, int size, int footerRows) {
+        int rows = Math.clamp(footerRows, 0, 2);
+        int plotTop = y + 17;
+        int footerTop = Math.max(plotTop, y + size - 4 - rows * 10);
+        int available = footerTop - plotTop;
+        int radius = Math.max(0, Math.min(Math.max(0, size - 12), available) / 2 - 3);
+        return new RadarGeometry(x + size / 2, plotTop + available / 2, radius, plotTop, footerTop);
+    }
+
+    private static final int RADAR_RING_SAMPLES = 64;
+    private static final double[][] RADAR_RING = createRadarRing();
+
+    private static double[][] createRadarRing() {
+        double[][] ring = new double[2][RADAR_RING_SAMPLES];
+        for (int i = 0; i < RADAR_RING_SAMPLES; i++) {
+            double angle = i * Math.PI * 2 / RADAR_RING_SAMPLES;
+            ring[0][i] = Math.cos(angle);
+            ring[1][i] = Math.sin(angle);
+        }
+        return ring;
+    }
+
+    private void drawModernRadarPanel(Render2DEvent event, HudPanel panel, int footerRows) {
+        int background = 0xF4121D25;
+        event.graphics.fill(panel.x() + 2, panel.y(), panel.right() - 2, panel.bottom(), background);
+        event.graphics.fill(panel.x(), panel.y() + 2, panel.x() + 2, panel.bottom() - 2, background);
+        event.graphics.fill(panel.right() - 2, panel.y() + 2, panel.right(), panel.bottom() - 2, background);
+        event.graphics.fill(panel.x() + 4, panel.y(), panel.right() - 4, panel.y() + 1, 0xB65C8990);
+        event.graphics.fill(panel.x() + 5, panel.y() + 15, panel.right() - 5, panel.y() + 16, 0x92536B72);
+        if (footerRows > 0) {
+            int divider = panel.bottom() - 4 - footerRows * 10;
+            event.graphics.fill(panel.x() + 5, divider, panel.right() - 5, divider + 1, 0x92536B72);
+        }
+    }
+
+    private void drawModernRadarGuide(Render2DEvent event, int cx, int cy, int radius,
+                                      boolean headingUp, double sin, double cos) {
+        if (radius < 3) return;
+        int guide = 0x70415D64;
+        event.graphics.fill(cx - radius, cy, cx + radius + 1, cy + 1, guide);
+        event.graphics.fill(cx, cy - radius, cx + 1, cy + radius + 1, guide);
+        drawRadarRing(event, cx, cy, radius, 1, 0xC8649296);
+        if (radius >= 12) drawRadarRing(event, cx, cy, radius / 2, 2, 0x80516C72);
+        int tipX = cx + (headingUp ? 0 : (int) Math.round(-sin * radius));
+        int tipY = cy + (headingUp ? -radius : (int) Math.round(cos * radius));
+        event.graphics.fill(tipX - 1, tipY - 1, tipX + 2, tipY + 2, 0xFFB2ECE8);
+        event.graphics.fill(cx - 1, cy - 1, cx + 2, cy + 2, 0xFFF1F5F9);
+    }
+
+    private void drawRadarRing(Render2DEvent event, int cx, int cy, int radius, int stride, int color) {
+        for (int i = 0; i < RADAR_RING_SAMPLES; i += stride) {
+            int x = cx + (int) Math.round(RADAR_RING[0][i] * radius);
+            int y = cy + (int) Math.round(RADAR_RING[1][i] * radius);
+            event.graphics.fill(x, y, x + 1, y + 1, color);
+        }
+    }
+
     private void drawRadar(Render2DEvent event, HudPanel panel, Entity focusTarget) {
         int neutral = 0xFF72B9DE;
-        drawPanel(event, panel, neutral);
+        boolean modern = radarStyle.get() == RadarStyle.Modern;
+        int footerRows = (radarShowCounts.get() ? 1 : 0) + (radarDepthSummary.get() ? 1 : 0);
+        if (modern) drawModernRadarPanel(event, panel, footerRows);
+        else drawPanel(event, panel, neutral);
         int range = radarRange.get();
-        int cx = panel.x() + panel.width() / 2;
-        int cy = panel.y() + panel.height() / 2;
-        int radius = (Math.min(panel.width(), panel.height()) - 30) / 2;
+        RadarGeometry geometry = modern ? radarGeometry(panel.x(), panel.y(), panel.width(), footerRows) : null;
+        int cx = modern ? geometry.centerX() : panel.x() + panel.width() / 2;
+        int cy = modern ? geometry.centerY() : panel.y() + panel.height() / 2;
+        int radius = modern ? geometry.radius() : (Math.min(panel.width(), panel.height())
+            - (radarDepthSummary.get() && radarShowCounts.get() ? 40 : 30)) / 2;
         boolean headingUp = radarOrientation.get() == RadarOrientation.HeadingUp;
         double yaw = Math.toRadians(mc.player.getYRot());
         double sin = Math.sin(yaw);
         double cos = Math.cos(yaw);
-        drawRadarGuide(event, cx, cy, radius, headingUp, sin, cos);
+        if (modern) drawModernRadarGuide(event, cx, cy, radius, headingUp, sin, cos);
+        else drawRadarGuide(event, cx, cy, radius, headingUp, sin, cos);
         int dots = 0;
+        radarLowestPlayer = null;
+        radarLowestDelta = Double.POSITIVE_INFINITY;
         if (radarLevel == mc.level) {
             int limit = radarLimit.get();
             int height = radarHeight.get();
@@ -9064,19 +10502,39 @@ public class ESP extends Module {
             double y = Mth.lerp(event.tickDelta, mc.player.yOld, mc.player.getY());
             double z = Mth.lerp(event.tickDelta, mc.player.zOld, mc.player.getZ());
             RadarFrame frame = new RadarFrame(x, y, z, cx, cy, radius, range, height, headingUp, sin, cos, event.tickDelta);
-            boolean showPin = focusTarget != null && entities.get().contains(focusTarget.getType()) && frame.includes(focusTarget);
+            boolean showPin = radarAccepts(focusTarget, radarPlayersOnly.get()) && frame.includes(focusTarget);
             dots = drawRadarDots(event, frame, showPin ? focusTarget : null, limit - (showPin ? 1 : 0));
             if (showPin) {
-                drawRadarEntity(event, frame, focusTarget, true);
+                considerRadarDepth(frame, focusTarget);
+                drawRadarEntity(event, frame, focusTarget, true, false);
                 dots++;
             }
+            if (radarLowestPlayer != null) drawRadarEntity(event, frame, radarLowestPlayer, radarLowestPlayer == focusTarget, true);
         }
-        drawHudText(event, "RADAR · " + range + " m", panel.x() + 5, panel.y() + 4, panel.width() - 10, neutral);
+        if (modern) {
+            String rangeText = range + " m";
+            int available = panel.width() - 12;
+            int rangeWidth = mc.font.width(rangeText);
+            int titleWidth = mc.font.width("RADAR");
+            if (titleWidth + rangeWidth + 5 <= available) {
+                drawHudText(event, "RADAR", panel.x() + 6, panel.y() + 4, titleWidth, PANEL_FG);
+                drawHudText(event, rangeText, panel.right() - 6 - rangeWidth, panel.y() + 4, rangeWidth, neutral);
+            } else drawHudText(event, "RADAR", panel.x() + 6, panel.y() + 4, available, PANEL_FG);
+        } else drawHudText(event, "RADAR · " + range + " m", panel.x() + 5, panel.y() + 4, panel.width() - 10, neutral);
+        int footerY = panel.bottom() - 11;
+        if (radarDepthSummary.get()) {
+            String depth = radarLowestPlayer == null ? (modern ? "None below shown" : "No player below shown")
+                : "Y " + Mth.floor(radarLowestPlayer.getY()) + " · " + radarLowestPlayer.getName().getString();
+            drawHudText(event, depth, panel.x() + 5, footerY, panel.width() - 10, PANEL_WARNING);
+            footerY -= 10;
+        }
         if (radarShowCounts.get()) {
             int eligible = radarLevel == mc.level ? radarEligible : 0;
-            drawHudText(event, dots + " shown / " + eligible + " seen", panel.x() + 5, panel.bottom() - 11,
+            String count = modern && dots == eligible ? dots + " tracked" : dots + " shown / " + eligible + " seen";
+            drawHudText(event, count, panel.x() + 5, footerY,
                 panel.width() - 10, PANEL_MUTED);
         }
+        radarLowestPlayer = null;
     }
 
     private final List<Entity> radarDrawOrder = new ArrayList<>();
@@ -9087,13 +10545,15 @@ public class ESP extends Module {
             for (RadarPoint point : radarPoints) {
                 if (radarDrawOrder.size() >= limit) break;
                 Entity entity = radarLevel.getEntity(point.id());
-                if (entity == pinned || !isInspectable(entity) || !entity.getUUID().equals(point.uuid())
-                    || !entities.get().contains(entity.getType()) || !frame.includes(entity)) continue;
+                if (entity == pinned || !radarAccepts(entity, radarPlayersOnly.get())
+                    || !entity.getUUID().equals(point.uuid()) || !frame.includes(entity)) continue;
                 radarDrawOrder.add(entity);
             }
-            // Draw far to near so the nearest dot wins where dots overlap.
+            // Draw lower-priority dots first so nearby and depth-prioritized dots remain visible.
             for (int i = radarDrawOrder.size() - 1; i >= 0; i--) {
-                drawRadarEntity(event, frame, radarDrawOrder.get(i), false);
+                Entity entity = radarDrawOrder.get(i);
+                considerRadarDepth(frame, entity);
+                drawRadarEntity(event, frame, entity, false, false);
             }
             return radarDrawOrder.size();
         } finally {
@@ -9118,7 +10578,7 @@ public class ESP extends Module {
         event.graphics.fill(cx - 1, cy - 1, cx + 2, cy + 2, PANEL_FG);
     }
 
-    private void drawRadarEntity(Render2DEvent event, RadarFrame frame, Entity entity, boolean pinned) {
+    private void drawRadarEntity(Render2DEvent event, RadarFrame frame, Entity entity, boolean pinned, boolean lowest) {
         double dx = frame.dx(entity);
         double dz = frame.dz(entity);
         if (frame.headingUp()) rotateRadar(dx, dz, frame.sin(), frame.cos(), radarOffset);
@@ -9130,6 +10590,19 @@ public class ESP extends Module {
         int color = withAlpha(pinned ? focusColor.get() : getEntityTypeColor(entity), 255);
         if (pinned) event.graphics.fill(px - 3, py - 3, px + 4, py + 4, 0xFF10151A);
         event.graphics.fill(px - size, py - size, px + size + 1, py + size + 1, color);
+        if (lowest) {
+            if (radarStyle.get() == RadarStyle.Modern) {
+                event.graphics.fill(px - 1, py - 5, px + 2, py - 3, PANEL_WARNING);
+                event.graphics.fill(px - 1, py + 4, px + 2, py + 6, PANEL_WARNING);
+                event.graphics.fill(px - 5, py - 1, px - 3, py + 2, PANEL_WARNING);
+                event.graphics.fill(px + 4, py - 1, px + 6, py + 2, PANEL_WARNING);
+            } else {
+                event.graphics.fill(px - 4, py - 4, px + 5, py - 3, PANEL_WARNING);
+                event.graphics.fill(px - 4, py + 3, px + 5, py + 4, PANEL_WARNING);
+                event.graphics.fill(px - 4, py - 3, px - 3, py + 3, PANEL_WARNING);
+                event.graphics.fill(px + 3, py - 3, px + 4, py + 3, PANEL_WARNING);
+            }
+        }
         if (radarHeightMarks.get()) {
             double dy = frame.dy(entity);
             if (dy >= 4) event.graphics.fill(px, py - size - 2, px + 1, py - size, color);
@@ -9157,9 +10630,11 @@ public class ESP extends Module {
         drawFrameBoxes(event);
         drawProjectileBoxes(event);
         drawProjectileTrails(event);
+        drawForecastPaths(event);
         drawObservedLinks(event);
         renderMotionReview(event);
         boolean drawLinks = relationshipLines.get();
+        boolean drawSkeletons = playerSkeletons.get() && !Modules.get().isActive(SkeletonESP.class);
         if (showLastSeenMarkers()) {
             int limit = historicalMarkerLimit(), drawn = 0;
             for (LastSeen entry : lastSeenEntities.reversed().values()) {
@@ -9169,7 +10644,7 @@ public class ESP extends Module {
             }
         }
         if (motionTrails.get()) drawMotionTrails(event);
-        if (currentMode == Mode._2D && !drawLinks) return;
+        if (currentMode == Mode._2D && !drawLinks && !drawSkeletons) return;
 
         if (currentMode != Mode._2D) count = 0;
 
@@ -9178,6 +10653,11 @@ public class ESP extends Module {
             target = hr.getEntity();
 
         for (Entity entity : mc.level.entitiesForRendering()) {
+            if (drawSkeletons && entity instanceof Player player && !player.isRemoved() && !shouldSkip(player)) {
+                Color color = getColor(player);
+                if (color != null) SkeletonESP.drawPlayer(event, player, color, playerSkeletonGeometry,
+                    playerSkeletonJoints.get(), playerSkeletonMotion.get());
+            }
             if (drawLinks) {
                 drawRelationship(event, entity, entity.getVehicle(), rideLinkColor.get());
                 if (entity instanceof Leashable leashable) {
@@ -9367,11 +10847,11 @@ public class ESP extends Module {
 
         overlay.reset();
         entityLabelCandidates.clear();
-        boolean drawLabels = entityLabels.get();
-        var cameraPos = mc.gameRenderer.mainCamera().position();
+        EntityLabelFrame labels = entityLabels.get() ? entityLabelFrame() : null;
         double scale = mc.getWindow().calculateScale(1, false);
         double screenWidth = mc.getWindow().getWidth() / scale, screenHeight = mc.getWindow().getHeight() / scale;
         boolean drawEdges = offscreenIndicators.get();
+        boolean drawHealthMeters = healthMeters.get();
         boolean pulse = pulse2d.get();
         double pulseFactor = pulse ? ESPPulse.factor(System.nanoTime(), pulseSpeed.get()) : 1;
         HotbarBounds hotbar = drawEdges ? hotbarBounds() : null;
@@ -9395,25 +10875,30 @@ public class ESP extends Module {
             if (drawEdges && NametagUtils.to2DEdge(projected, pos1, pos2, box, x, y, z, 12, edgeAnchor, edgeDirection)) {
                 if (hotbar != null) hotbar.move(edgeAnchor, edgeDirection);
                 overlay.addArrow(edgeAnchor.x, edgeAnchor.y, edgeDirection.x, edgeDirection.y, color);
-                if (drawLabels && color.a > 0) {
-                    entityLabelCandidates.add(new EntityLabel(entity, entity.distanceToSqr(cameraPos),
+                if (labels != null && color.a > 0) {
+                    queueEntityLabel(labels, entity,
                         (edgeAnchor.x - edgeDirection.x * 16) * scale, (edgeAnchor.y - edgeDirection.y * 16) * scale,
-                        0, new Color(color), true));
+                        0, color, true);
                 }
             } else if (projected) {
-                overlay.addBox(pos1.x, pos1.y, pos2.x, pos2.y, color);
-                if (drawLabels && color.a > 0 && pos2.x >= 0 && pos1.x <= screenWidth && pos2.y >= 0 && pos1.y <= screenHeight) {
-                    entityLabelCandidates.add(new EntityLabel(entity, entity.distanceToSqr(cameraPos),
-                        (box.minX + box.maxX) / 2 + x, box.maxY + y + 0.2, (box.minZ + box.maxZ) / 2 + z, new Color(color), false));
+                double health = Double.NaN;
+                if (drawHealthMeters && entity instanceof LivingEntity living) {
+                    float value = living.getHealth(), maximum = living.getMaxHealth();
+                    if (Float.isFinite(value) && Float.isFinite(maximum) && maximum > 0) health = healthFraction(value, maximum);
+                }
+                overlay.addBox(pos1.x, pos1.y, pos2.x, pos2.y, color, health);
+                if (labels != null && color.a > 0 && pos2.x >= 0 && pos1.x <= screenWidth && pos2.y >= 0 && pos1.y <= screenHeight) {
+                    queueEntityLabel(labels, entity,
+                        (box.minX + box.maxX) / 2 + x, box.maxY + y + 0.2, (box.minZ + box.maxZ) / 2 + z, color, false);
                 }
             }
         }
 
         count = overlay.size();
         overlay.render(Renderer2D.COLOR, shapeMode.get(), fillOpacity.get(),
-            outlineStyle.get() == OutlineStyle.Corners, outlineContrast.get());
+            outlineStyle.get() == OutlineStyle.Corners, outlineContrast.get(), screenWidth, screenHeight);
 
-        if (drawLabels) drawEntityLabels(event, false);
+        if (labels != null) drawEntityLabels(event, labels, false);
     }
 
     @EventHandler
@@ -9421,54 +10906,135 @@ public class ESP extends Module {
         if ((mode.get() != Mode.Shader && mode.get() != Mode.Glow) || !shaderEntityLabels.get()
             || mc.level == null || mc.player == null) return;
         entityLabelCandidates.clear();
-        var camera = mc.gameRenderer.mainCamera().position();
+        EntityLabelFrame labels = entityLabelFrame();
         for (Entity entity : mc.level.entitiesForRendering()) {
             if (shouldSkip(entity)) continue;
+            double distanceSquared = labels.distanceSquared(entity);
+            if (!withinDistance(distanceSquared, labels.range())) continue;
             Color color = getColor(entity);
             if (color == null || color.a == 0) continue;
             AABB box = entity.getBoundingBox();
             double x = Mth.lerp(event.tickDelta, entity.xOld, entity.getX()) - entity.getX();
             double y = Mth.lerp(event.tickDelta, entity.yOld, entity.getY()) - entity.getY();
             double z = Mth.lerp(event.tickDelta, entity.zOld, entity.getZ()) - entity.getZ();
-            entityLabelCandidates.add(new EntityLabel(entity, entity.distanceToSqr(camera),
+            entityLabelCandidates.add(new EntityLabel(entity, labels.priority(entity), distanceSquared,
                 (box.minX + box.maxX) / 2 + x, box.maxY + y + 0.2, (box.minZ + box.maxZ) / 2 + z,
                 new Color(color), false));
         }
-        drawEntityLabels(event, true);
+        drawEntityLabels(event, labels, true);
     }
 
-    private void drawEntityLabels(Render2DEvent event, boolean showHeldItem) {
+    private EntityLabelFrame entityLabelFrame() {
+        LabelDetail detail = liveLabelDetail.get();
+        boolean adaptive = detail == LabelDetail.Adaptive;
+        boolean automatic = detail == LabelDetail.Automatic;
+        boolean preferAim = automatic || prioritizeAimedLabel.get(), preferPin = automatic || prioritizeFocusLabel.get();
+        Entity aimed = (preferAim || adaptive) && mc.hitResult instanceof EntityHitResult hit ? hit.getEntity() : null;
+        Entity pinned = (preferPin || adaptive) ? focusedEntity() : null;
+        return new EntityLabelFrame(mc.gameRenderer.mainCamera().position(), labelRenderRange.get(),
+            pinned, aimed, preferPin, preferAim, prioritizePlayerLabels.get(), detail, adaptive ? liveLabelDetailRange.get() : 0);
+    }
+
+    static int entityLabelPriority(boolean pinned, boolean aimed, boolean preferredPlayer) {
+        if (pinned) return 0;
+        if (aimed) return 1;
+        return preferredPlayer ? 2 : 3;
+    }
+
+    private void queueEntityLabel(EntityLabelFrame labels, Entity entity, double x, double y, double z, Color color, boolean screenSpace) {
+        double distanceSquared = labels.distanceSquared(entity);
+        if (!withinDistance(distanceSquared, labels.range())) return;
+        entityLabelCandidates.add(new EntityLabel(entity, labels.priority(entity), distanceSquared, x, y, z, new Color(color), screenSpace));
+    }
+
+    private void drawEntityLabels(Render2DEvent event, EntityLabelFrame frame, boolean showHeldItem) {
+        boolean crowded;
+        if (frame.detail() == LabelDetail.Automatic) {
+            if (labelCrowdLevel != mc.level) {
+                labelCrowd.clear();
+                labelCrowdLevel = mc.level;
+            }
+            crowded = labelCrowd.update(onScreenLabelCount());
+        } else {
+            labelCrowd.clear();
+            labelCrowdLevel = null;
+            crowded = false;
+        }
         if (entityLabelCandidates.isEmpty()) return;
-        entityLabelCandidates.sort(prioritizePlayerLabels.get() ? PLAYER_LABEL_FIRST : CLOSEST_LABEL_FIRST);
+        entityLabelCandidates.sort(ENTITY_LABEL_ORDER);
         entityLabelLayout.clear();
         if (avoidHudLabels.get()) WorldMarkerHudSpace.reserve(entityLabelLayout, event.graphics);
         reserveUtilityHud(entityLabelLayout, event);
         entityLabelBatch.begin(event.graphics);
         int limit = labelRenderLimit.get();
-        int range = labelRenderRange.get();
+        boolean extraEquipment = showHeldItem && shaderEquipmentDetails.get();
+        boolean showHealth = !showHeldItem || shaderLabelHealth.get();
+        boolean allowCompact = showHeldItem || compactHealthLabels.get();
         for (EntityLabel label : entityLabelCandidates) {
             if (limit > 0 && entityLabelBatch.size() >= limit) break;
-            if (!withinDistance(label.distanceSquared(), range)) continue;
             Entity entity = label.entity();
             String name = entity.getName().getString();
             String text;
             String compact = null;
-            if (showHeldItem) {
-                LivingEntity living = entity instanceof LivingEntity e ? e : null;
-                String mainHand = living == null ? null : itemName(living.getMainHandItem());
-                String offHand = living == null || !shaderEquipmentDetails.get() ? null : itemName(living.getOffhandItem());
-                int armorSlots = living == null || !shaderEquipmentDetails.get() ? 0 : armorSlots(living);
-                compact = ESPLabelText.format(name, label.distanceSquared(), null);
-                text = ESPLabelText.withEquipment(compact, mainHand, offHand, armorSlots);
-            } else {
-                Float health = entity instanceof LivingEntity living ? living.getHealth() : null;
+            if (entity instanceof LivingEntity living && frame.showsDetails(label, crowded)) {
+                Float health = showHealth ? living.getHealth() : null;
                 text = ESPLabelText.format(name, label.distanceSquared(), health);
-                if (health != null && compactHealthLabels.get()) compact = ESPLabelText.format(name, label.distanceSquared(), null);
+                boolean hasDetails = health != null;
+                if (showHeldItem) {
+                    String mainHand = itemName(living.getMainHandItem());
+                    String offHand = extraEquipment ? itemName(living.getOffhandItem()) : null;
+                    int armorSlots = extraEquipment ? armorSlots(living) : 0;
+                    text = ESPLabelText.withEquipment(text, mainHand, offHand, armorSlots);
+                    hasDetails |= mainHand != null || offHand != null || armorSlots > 0;
+                }
+                if (allowCompact && hasDetails) compact = ESPLabelText.format(name, label.distanceSquared(), null);
+            } else {
+                text = ESPLabelText.format(name, label.distanceSquared(), null);
+            }
+            if (showHeldItem && shaderLabelHeight.get()) {
+                double entityY = Mth.lerp(event.tickDelta, entity.yOld, entity.getY());
+                String height = shaderLabelHeightSuffix(entityY, frame.camera().y);
+                text += height;
+                if (compact != null) compact += height;
             }
             entityLabelPos.set(label.x(), label.y(), label.z());
             entityLabelBatch.add(entityLabelPos, text, compact, label.color(), entityLabelLayout, label.screenSpace());
         }
         entityLabelBatch.end(event.graphics, showHeldItem);
+    }
+
+    static String shaderLabelHeightSuffix(double entityY, double cameraY) {
+        double difference = entityY - cameraY;
+        if (!Double.isFinite(difference)) return "";
+        long blocks = Math.round(Math.abs(difference));
+        if (blocks == 0) return "";
+        return " · " + blocks + (difference > 0 ? " above" : " below");
+    }
+
+    private int onScreenLabelCount() {
+        var window = mc.getWindow();
+        double scale = window.calculateScale(1, false);
+        double width = window.getWidth(), height = window.getHeight();
+        int count = 0;
+        for (EntityLabel label : entityLabelCandidates) {
+            double x, y;
+            if (label.screenSpace()) {
+                x = label.x();
+                y = label.y();
+            } else {
+                if (!NametagUtils.projectHudPoint(label.x(), label.y(), label.z(), labelCrowdProjection)) continue;
+                x = labelCrowdProjection.x * scale;
+                y = labelCrowdProjection.y * scale;
+            }
+            if (labelOnScreen(x, y, width, height) && ++count == LabelCrowdState.ENTER) break;
+        }
+        int limit = labelRenderLimit.get();
+        return limit > 0 ? Math.min(count, limit) : count;
+    }
+
+    static boolean labelOnScreen(double x, double y, double width, double height) {
+        return Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(width) && Double.isFinite(height)
+            && width > 0 && height > 0 && x >= 0 && x <= width && y >= 0 && y <= height;
     }
 
     private static String itemName(ItemStack item) {
@@ -9485,6 +11051,18 @@ public class ESP extends Module {
 
     public float glowStrength() {
         return (float) (glowMultiplier.get() * (softGlow.get() && glowPulse.get() ? ESPPulse.factor(System.nanoTime(), glowPulseSpeed.get()) : 1));
+    }
+
+    private boolean supportsSoftGlow() {
+        return mode.get() == Mode.Shader || mode.get() == Mode.Glow;
+    }
+
+    private boolean showsEntityLabels() {
+        return mode.get() == Mode._2D ? entityLabels.get() : supportsSoftGlow() && shaderEntityLabels.get();
+    }
+
+    private boolean showsSoftGlowControls() {
+        return supportsSoftGlow() && softGlow.get();
     }
 
     private HotbarBounds hotbarBounds() {
@@ -9603,6 +11181,8 @@ public class ESP extends Module {
     }
 
     public enum OutlineStyle { Full, Corners }
+
+    public enum FocusMarkerStyle { Diamond, Brackets }
 
     public enum Mode {
         Box,

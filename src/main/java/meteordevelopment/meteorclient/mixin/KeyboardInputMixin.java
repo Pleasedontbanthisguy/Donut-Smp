@@ -9,6 +9,7 @@ import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.systems.modules.movement.Sneak;
 import meteordevelopment.meteorclient.systems.modules.movement.WaypointWalker;
 import meteordevelopment.meteorclient.systems.modules.render.Freecam;
+import meteordevelopment.meteorclient.systems.modules.world.AutoTunneler;
 import net.minecraft.client.player.ClientInput;
 import net.minecraft.client.player.KeyboardInput;
 import net.minecraft.world.entity.player.Input;
@@ -31,7 +32,13 @@ public abstract class KeyboardInputMixin extends ClientInput {
             keyPresses = walking;
             moveVector = meteor$walkerForward;
         }
-        if (Modules.get().get(Sneak.class).doVanilla() || Modules.get().get(Freecam.class).staySneaking())
+        var tunneler = Modules.get().get(AutoTunneler.class);
+        Input tunneling = tunneler.drive(keyPresses);
+        if (tunneling != keyPresses) {
+            keyPresses = tunneling;
+            moveVector = tunneling.forward() ? meteor$walkerForward : Vec2.ZERO;
+        }
+        if (!tunneler.releasingSneakForRaidUse() && (Modules.get().get(Sneak.class).doVanilla() || Modules.get().get(Freecam.class).staySneaking()))
             keyPresses = new Input(
                 keyPresses.forward(),
                 keyPresses.backward(),

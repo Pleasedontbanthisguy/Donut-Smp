@@ -5,6 +5,9 @@
 
 package meteordevelopment.meteorclient.systems.modules.render;
 
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.protocol.game.ClientboundBlockDestructionPacket;
+
 import java.util.List;
 
 public final class ServerSignalBufferTest {
@@ -85,6 +88,33 @@ public final class ServerSignalBufferTest {
         check(!ServerSignalFilter.matches(List.of("flame"), "example:flame", true), "A vanilla shorthand does not match a different namespace");
         check(ServerSignalFilter.matches(List.of("2001"), "2001", false), "World event IDs match exactly");
         check(!ServerSignalFilter.matches(List.of("2001"), "1001", false), "Different world event IDs are excluded");
+        breakReports();
+    }
+
+    private static void breakReports() {
+        var reports = ServerSignalBuffer.latestPerPosition(2);
+        var position = new BlockPos(-17, -32, 64);
+        ServerBreakReports.record(reports, new ClientboundBlockDestructionPacket(42, position, 0), null, false, 10, 20);
+        var first = reports.signals().iterator().next();
+        check(first.x() == -16.5 && first.y() == -31.5 && first.z() == 64.5, "report retains the server position");
+        check(first.label().contains("stage 0/9") && first.label().contains("actor ID 42")
+            && first.label().contains("chunk unloaded"), "unknown actors and unloaded chunks remain explicit");
+
+        ServerBreakReports.record(reports, new ClientboundBlockDestructionPacket(42, position, 9), "Alex", true, 15, 20);
+        check(reports.signals().size() == 1 && reports.signals().iterator().next().label().contains("stage 9/9 | tracked actor Alex"),
+            "a newer stage replaces the old position report");
+        ServerBreakReports.record(reports, new ClientboundBlockDestructionPacket(42, position, 255), null, true, 20, 20);
+        check(reports.signals().size() == 1 && reports.signals().iterator().next().label().contains("stage 9/9"),
+            "clear reports do not create a marker at a potentially unrelated packet position");
+        ServerBreakReports.record(reports, new ClientboundBlockDestructionPacket(7, new BlockPos(0, 0, 0), 10), null, true, 21, 20);
+        check(reports.signals().size() == 1, "out-of-range progress does not create a report");
+        ServerBreakReports.record(reports, new ClientboundBlockDestructionPacket(7, new BlockPos(0, 0, 0), 2), null, true, 21, 20);
+        check(reports.signals().size() == 2, "distinct positions are retained");
+        ServerBreakReports.record(reports, new ClientboundBlockDestructionPacket(8, new BlockPos(1, 0, 0), 2), null, true, 22, 20);
+        check(reports.signals().size() == 2 && reports.signals().stream().noneMatch(signal -> signal.x() == -16.5),
+            "oldest reports are evicted at the capacity limit");
+        reports.expire(42, 20);
+        check(reports.signals().isEmpty(), "reports expire at the configured lifetime");
     }
 
     private static void check(boolean condition, String message) {

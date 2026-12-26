@@ -126,7 +126,6 @@
     "ItemStackMixin",
     "ItemStackRenderStateAccessor",
     "ItemTransformMixin",
-    "JoinMultiplayerScreenMixin",
     "KeyboardHandlerMixin",
     "KeyboardInputMixin",
     "KeyMappingAccessor",

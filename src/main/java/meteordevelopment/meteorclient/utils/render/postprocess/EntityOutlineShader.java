@@ -24,12 +24,14 @@ public class EntityOutlineShader extends EntityShader {
 
     @Override protected boolean shouldDraw() {
         if (esp == null) esp = Modules.get().get(ESP.class);
-        return esp.isShader();
+        return EntityOutlinePass.required(esp.isShader(), esp.isGlow(), esp.softGlow.get(), esp.glowMultiplier.get());
     }
 
     @Override public boolean shouldDraw(Entity entity) { return shouldDraw() && !esp.shouldSkip(entity); }
 
-    private boolean softGlow() { return esp.softGlow.get() && esp.shapeMode.get() != ShapeMode.Sides; }
+    private boolean softGlow() {
+        return esp.softGlow.get() && (esp.isGlow() || esp.shapeMode.get() != ShapeMode.Sides);
+    }
     private boolean cacheRows() {
         return softGlow() || (esp.distanceFieldOutline.get() && esp.cacheWideOutlines.get()
             && esp.outlineWidth.get() >= MIN_CACHED_WIDTH && esp.shapeMode.get() != ShapeMode.Sides);
@@ -42,9 +44,11 @@ public class EntityOutlineShader extends EntityShader {
     }
 
     @Override protected void preparePass(GpuBufferSlice postData, GpuSampler sampler) {
-        int core = esp.outlineWidth.get();
-        int radius = core + (softGlow() ? esp.glowRadius.get() : 0);
-        parameters = OutlineUniforms.write(radius, esp.fillOpacity.get().floatValue(), esp.shapeMode.get().ordinal(),
+        // Glow already has a vanilla outline. Render only the exterior halo here.
+        int core = esp.isGlow() ? 0 : esp.outlineWidth.get();
+        int radius = core + (softGlow() ? esp.glowRadius.get() : 0) + (esp.isGlow() ? 1 : 0);
+        int shape = esp.isGlow() ? ShapeMode.Lines.ordinal() : esp.shapeMode.get().ordinal();
+        parameters = OutlineUniforms.write(radius, esp.fillOpacity.get().floatValue(), shape,
             esp.glowStrength(), core);
         if (cacheRows()) cache.prepare(framebuffer, postData, parameters, sampler);
     }

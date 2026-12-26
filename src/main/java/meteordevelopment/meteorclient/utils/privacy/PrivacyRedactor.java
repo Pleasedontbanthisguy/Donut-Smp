@@ -21,6 +21,7 @@ public final class PrivacyRedactor {
 
     public static String redact(String text) {
         if (text == null || text.isEmpty()) return text;
+        text = SensitiveTextRedactor.redact(text);
         if (HOME != null) text = HOME.matcher(text).replaceAll("[home]");
         if (USER != null) text = USER.matcher(text).replaceAll("[username]");
         text = EMAIL.matcher(text).replaceAll("[email]");

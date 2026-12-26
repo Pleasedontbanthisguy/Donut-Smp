@@ -15,6 +15,8 @@ public final class AutoRtpJournalTest {
         snapshotsAndPositionsAreImmutable();
         calculatesLongDistanceWithoutOverflow();
         independentSessionsCanBeCleared();
+        remoteScopeRejectsDifferentConnectionsAndDimensions();
+        staleMenuEntriesCannotCrossActivations();
     }
 
     private static void rejectsInvalidEntries() {
@@ -78,6 +80,32 @@ public final class AutoRtpJournalTest {
         check(second.contains(trip(2)), "clear changed another session");
         first.add(trip(1));
         check(first.contains(trip(1)), "number could not restart after clear");
+    }
+
+    private static void remoteScopeRejectsDifferentConnectionsAndDimensions() {
+        Object connection = new Object();
+        Object another = new Object();
+        check(AutoRtpJournal.sameRemoteWorld(connection, connection, "overworld", new String("overworld")),
+            "same connection and dimension must preserve access");
+        check(!AutoRtpJournal.sameRemoteWorld(connection, another, "overworld", "overworld"),
+            "a new server connection must not expose old trips");
+        check(!AutoRtpJournal.sameRemoteWorld(connection, connection, "overworld", "nether"),
+            "a different dimension must not expose old trips");
+        check(!AutoRtpJournal.sameRemoteWorld(null, null, "overworld", "overworld")
+            && !AutoRtpJournal.sameRemoteWorld(connection, connection, null, null),
+            "missing connection or dimension cannot establish a scope");
+    }
+
+    private static void staleMenuEntriesCannotCrossActivations() {
+        AutoRtpJournal journal = new AutoRtpJournal(2);
+        var first = trip(1);
+        journal.add(first);
+        Object oldGeneration = journal.generation();
+        check(journal.contains(first, oldGeneration), "current menu entry must be usable");
+        journal.clear();
+        journal.add(trip(1));
+        check(!journal.contains(first, oldGeneration), "identical trip in a new activation must not revive an old button");
+        check(journal.contains(first, journal.generation()), "new generation can access its own trip");
     }
 
     private static AutoRtpJournal.Trip trip(int number) {

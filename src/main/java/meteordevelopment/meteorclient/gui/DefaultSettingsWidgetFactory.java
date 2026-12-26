@@ -99,6 +99,8 @@ public class DefaultSettingsWidgetFactory extends SettingsWidgetFactory {
             removeInfo.remove(list);
         }
 
+        if (!filter.isEmpty() && list.cells.isEmpty()) list.add(theme.label("No visible settings match.")).pad(4);
+        list.invalidate();
         return list;
     }
 
@@ -108,8 +110,10 @@ public class DefaultSettingsWidgetFactory extends SettingsWidgetFactory {
     }
 
     private void group(WVerticalList list, SettingGroup group, String filter, List<RemoveInfo> removeInfoList) {
-        WSection section = list.add(theme.section(group.name, group.sectionExpanded)).expandX().widget();
-        section.action = () -> group.sectionExpanded = section.isExpanded();
+        boolean filtered = !filter.isEmpty();
+        var groupCell = list.add(theme.section(group.name, filtered || group.sectionExpanded)).expandX();
+        WSection section = groupCell.widget();
+        if (!filtered) section.action = () -> group.sectionExpanded = section.isExpanded();
 
         WTable table = section.add(theme.table()).expandX().widget();
 
@@ -118,11 +122,13 @@ public class DefaultSettingsWidgetFactory extends SettingsWidgetFactory {
         for (Setting<?> setting : group) {
             String title = setting.module instanceof meteordevelopment.meteorclient.systems.modules.render.Blur && setting.name.equals("meteor")
                 ? "U Screens" : setting.title;
-            if (!Strings.CI.contains(title, filter)) continue;
+            if (!Strings.CI.contains(title, filter) && !Strings.CI.contains(setting.title, filter)
+                && !Strings.CI.contains(setting.name, filter)) continue;
 
             boolean visible = setting.isVisible();
             setting.lastWasVisible = visible;
             if (!visible) {
+                if (filtered) continue;
                 if (removeInfo == null) removeInfo = new RemoveInfo(section, table);
                 removeInfo.markRowForRemoval();
             }
@@ -135,7 +141,8 @@ public class DefaultSettingsWidgetFactory extends SettingsWidgetFactory {
             table.row();
         }
 
-        if (removeInfo != null) removeInfoList.add(removeInfo);
+        if (table.cells.isEmpty()) list.remove(groupCell);
+        else if (removeInfo != null) removeInfoList.add(removeInfo);
     }
 
     private static class RemoveInfo {

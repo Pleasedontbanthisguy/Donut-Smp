@@ -74,7 +74,7 @@ public abstract class LocalPlayerMixin extends AbstractClientPlayer {
 
     @Inject(method = "isShiftKeyDown", at = @At("HEAD"), cancellable = true)
     private void onIsShiftKeyDown(CallbackInfoReturnable<Boolean> cir) {
-        if (Modules.get().get(Scaffold.class).scaffolding()) cir.setReturnValue(false);
+        if (Modules.get().get(Scaffold.class).suppressesSneak()) cir.setReturnValue(false);
         if (Modules.get().get(Flight.class).noSneak()) cir.setReturnValue(false);
     }
 

@@ -41,6 +41,26 @@ public final class WorldMarkerLabelLayoutTest {
         check(layout.tryPlaceNear(100, 70, 120, 20, 200, 100, 0, 0) == null, "long label should collide");
         check(layout.tryPlaceNear(100, 70, 30, 20, 200, 100, 0, 0) != null, "compact fallback should fit");
         layout.clear();
+
+        // A small slide can clear the edge of a HUD panel without losing the label.
+        var leftPanel = new WorldMarkerLabelLayout.Rect(0, 0, 80, 100);
+        layout.reserve(leftPanel.left(), leftPanel.top(), leftPanel.width(), leftPanel.height());
+        var shiftedRight = layout.tryPlaceNear(100, 70, 60, 20, 200, 100, 0, 0);
+        check(shiftedRight != null && shiftedRight.left() > 70 && shiftedRight.left() <= 100,
+            "partially blocked label should move a bounded distance to the right");
+        check(!shiftedRight.overlaps(leftPanel), "shifted label must still avoid the HUD panel");
+        layout.clear();
+        var rightPanel = new WorldMarkerLabelLayout.Rect(120, 0, 80, 100);
+        layout.reserve(rightPanel.left(), rightPanel.top(), rightPanel.width(), rightPanel.height());
+        var shiftedLeft = layout.tryPlaceNear(100, 70, 60, 20, 200, 100, 0, 0);
+        check(shiftedLeft != null && shiftedLeft.left() < 70 && shiftedLeft.left() >= 40,
+            "partially blocked label should move a bounded distance to the left");
+        check(!shiftedLeft.overlaps(rightPanel), "left shift must still avoid the HUD panel");
+        layout.clear();
+        layout.reserve(0, 0, 140, 100);
+        check(layout.tryPlaceNear(100, 70, 60, 20, 200, 100, 0, 0) == null,
+            "a label must not wander beyond the bounded slide or cover a panel");
+        layout.clear();
         var leftArrow = layout.tryPlaceNear(12, 300, 120, 20, 800, 600, 30, 80);
         var rightArrow = layout.tryPlaceNear(788, 300, 120, 20, 800, 600, 30, 80);
         var bottomArrow = layout.tryPlaceNear(400, 590, 120, 20, 800, 600, 30, 80);
@@ -58,6 +78,25 @@ public final class WorldMarkerLabelLayoutTest {
             var noReservation = layout.tryPlaceNear(45, 70, 26, 18, 400, 200, 0, 0);
             check(noReservation != null && noReservation.top() == 52, "reused bucket leaks an earlier frame");
         }
+
+        layout.clear();
+        layout.reserve(-1e12, 40, 2e12, 50);
+        var aboveLargeReservation = layout.tryPlaceNear(100, 66, 48, 12, 400, 200, 0, 0);
+        check(aboveLargeReservation != null && aboveLargeReservation.bottom() <= 37, "large reservations still keep their full exclusion area");
+
+        layout.clear();
+        layout.reserve(40, 60, 40, 20);
+        var wideLabel = layout.tryPlaceNear(9000, 85, 18000, 12, 20000, 200, 0, 0);
+        check(wideLabel != null && wideLabel.bottom() <= 57, "large queries also check regularly indexed reservations");
+        layout.clear();
+        layout.reserve(Integer.MAX_VALUE * 32.0, 0, 32, 32);
+        check(layout.tryPlaceNear(100, 75, 48, 12, 400, 200, 0, 0).bottom() == 75,
+            "a far offscreen reservation does not hang or obscure a label");
+        layout.reserve(0, 0, Double.POSITIVE_INFINITY, 100);
+        check(layout.tryPlaceNear(100, 75, 48, 12, 400, 200, 0, 0) != null,
+            "discarding a malformed reservation leaves other labels usable");
+        check(layout.tryPlaceNear(100, 75, 48, 30, 400, 80, 30, 30) == null,
+            "a compact label cannot overlap insets when no safe area fits it");
     }
 
     private static void check(boolean ok, String message) {

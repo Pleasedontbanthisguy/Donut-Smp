@@ -7,6 +7,8 @@ package meteordevelopment.meteorclient.mixin;
 
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.llamalad7.mixinextras.sugar.Local;
 import meteordevelopment.meteorclient.MeteorClient;
@@ -21,11 +23,14 @@ import meteordevelopment.meteorclient.mixininterface.IMinecraft;
 import meteordevelopment.meteorclient.mixininterface.IVec3;
 import meteordevelopment.meteorclient.systems.config.Config;
 import meteordevelopment.meteorclient.systems.modules.Modules;
+import meteordevelopment.meteorclient.systems.modules.misc.AutoReconnect;
 import meteordevelopment.meteorclient.systems.modules.misc.InventoryTweaks;
+import meteordevelopment.meteorclient.systems.modules.player.AutoClicker;
 import meteordevelopment.meteorclient.systems.modules.player.FastUse;
 import meteordevelopment.meteorclient.systems.modules.player.Multitask;
 import meteordevelopment.meteorclient.systems.modules.render.ESP;
 import meteordevelopment.meteorclient.systems.modules.render.Freecam;
+import meteordevelopment.meteorclient.systems.modules.world.AutoTunneler;
 import meteordevelopment.meteorclient.systems.modules.world.HighwayBuilder;
 import meteordevelopment.meteorclient.utils.Utils;
 import meteordevelopment.meteorclient.utils.misc.CPSUtils;
@@ -33,6 +38,7 @@ import meteordevelopment.meteorclient.utils.misc.MeteorStarscript;
 import meteordevelopment.meteorclient.utils.network.OnlinePlayers;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Options;
+import net.minecraft.client.gui.screens.DisconnectedScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
@@ -121,6 +127,8 @@ public abstract class MinecraftMixin implements IMinecraft {
         MeteorClient.EVENT_BUS.post(TickEvent.Pre.get());
         Profiler.get().pop();
 
+        var tunneler = Modules.get().get(AutoTunneler.class);
+        if (tunneler != null && tunneler.consumeRaidUse()) startUseItem();
         if (rightClick && !startUseItemCalled && gameMode != null) startUseItem();
         rightClick = false;
     }
@@ -143,13 +151,21 @@ public abstract class MinecraftMixin implements IMinecraft {
         if (MeteorClient.EVENT_BUS.post(DoAttackEvent.get()).isCancelled()) cir.cancel();
     }
 
-    @Inject(method = "startUseItem", at = @At("HEAD"))
+    @Inject(method = "startUseItem", at = @At("HEAD"), cancellable = true)
     private void onStartUseItem(CallbackInfo ci) {
         startUseItemCalled = true;
+        var clicker = Modules.get().get(AutoClicker.class);
+        if (clicker != null) clicker.yieldToContainerUse();
+        var tunneler = Modules.get().get(AutoTunneler.class);
+        if (tunneler != null && tunneler.yieldToRaidUse()) ci.cancel();
     }
 
     @Inject(method = "disconnect(Lnet/minecraft/client/gui/screens/Screen;ZZ)V", at = @At("HEAD"))
     private void onDisconnect(Screen screen, boolean keepResourcePacks, boolean stopSound, CallbackInfo ci) {
+        if (screen instanceof DisconnectedScreen) {
+            var reconnect = Modules.get().get(AutoReconnect.class);
+            if (reconnect != null) reconnect.onDisconnect(screen, ((Minecraft) (Object) this).getCurrentServer());
+        }
         if (level != null) {
             MeteorClient.EVENT_BUS.post(GameLeftEvent.get());
         }
@@ -235,6 +251,19 @@ public abstract class MinecraftMixin implements IMinecraft {
     @ModifyExpressionValue(method = "continueAttack", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/LocalPlayer;isUsingItem()Z"))
     private boolean continueAttackModifyIsUsingItem(boolean original) {
         return !Modules.get().isActive(Multitask.class) && original;
+    }
+
+    @Inject(method = "continueAttack", at = @At("HEAD"), cancellable = true)
+    private void meteor$tunnelMine(boolean down, CallbackInfo ci) {
+        AutoTunneler tunneler = Modules.get().get(AutoTunneler.class);
+        if (tunneler != null && tunneler.mine(down)) ci.cancel();
+    }
+
+    @WrapMethod(method = "continueAttack")
+    private void meteor$continueAutoClickAtPlayer(boolean down, Operation<Void> original) {
+        var clicker = Modules.get().get(AutoClicker.class);
+        if (down && clicker != null && clicker.holdsAttackFromBody()) clicker.withPlayerTarget(true, () -> original.call(true));
+        else original.call(down);
     }
 
     @ModifyExpressionValue(method = "handleKeybinds", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/LocalPlayer;isUsingItem()Z", ordinal = 0))

@@ -11,6 +11,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.PriorityQueue;
+import java.util.UUID;
 
 /** A bounded snapshot of item stacks explicitly present in client-tracked data. */
 final class ReceivedItemFinder {
@@ -57,6 +58,57 @@ final class ReceivedItemFinder {
     record Snapshot(List<Entry> entries, int searchedSources, int omittedMatches, boolean partial, long observedAt) {
         Snapshot {
             entries = List.copyOf(entries);
+        }
+    }
+
+    record SourceCandidate<T>(Source source, BlockPos pos, UUID entityId, double distanceSquared, T value) {
+        SourceCandidate { pos = pos.immutable(); }
+    }
+
+    /** Retains the nearest eligible sources without holding references to every loaded source. */
+    static final class SourceSelector<T> {
+        private final SourceFilter filter;
+        private final double x, y, z, rangeSquared;
+        private final Comparator<SourceCandidate<T>> nearestOrder = Comparator
+            .comparingDouble((SourceCandidate<T> candidate) -> candidate.distanceSquared())
+            .thenComparingInt(candidate -> candidate.pos().getX())
+            .thenComparingInt(candidate -> candidate.pos().getY())
+            .thenComparingInt(candidate -> candidate.pos().getZ())
+            .thenComparing(SourceCandidate::source)
+            .thenComparing(SourceCandidate::entityId, Comparator.nullsFirst(Comparator.naturalOrder()));
+        private final PriorityQueue<SourceCandidate<T>> nearest = new PriorityQueue<>(MAX_SOURCES, nearestOrder.reversed());
+        private boolean partial;
+
+        private SourceSelector(SourceFilter filter, double x, double y, double z, double rangeSquared) {
+            this.filter = filter;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.rangeSquared = rangeSquared;
+        }
+
+        void offer(Source source, BlockPos pos, UUID entityId, T value) {
+            if (source == null || pos == null || value == null || !filter.accepts(source)) return;
+            double dx = pos.getX() + 0.5 - x, dy = pos.getY() + 0.5 - y, dz = pos.getZ() + 0.5 - z;
+            double distance = dx * dx + dy * dy + dz * dz;
+            if (!Double.isFinite(distance) || distance > rangeSquared) return;
+            var candidate = new SourceCandidate<>(source, pos, entityId, distance, value);
+            if (nearest.size() < MAX_SOURCES) nearest.add(candidate);
+            else {
+                partial = true;
+                if (nearestOrder.compare(candidate, nearest.peek()) < 0) {
+                    nearest.poll();
+                    nearest.add(candidate);
+                }
+            }
+        }
+
+        boolean partial() { return partial; }
+
+        List<SourceCandidate<T>> nearestFirst() {
+            var sorted = new ArrayList<>(nearest);
+            sorted.sort(nearestOrder);
+            return sorted;
         }
     }
 
@@ -120,6 +172,10 @@ final class ReceivedItemFinder {
             this.z = z;
             this.rangeSquared = (double) range * range;
             nearest = new PriorityQueue<>(limit, NEAREST.reversed());
+        }
+
+        <T> SourceSelector<T> selectSources() {
+            return new SourceSelector<>(filter, x, y, z, rangeSquared);
         }
 
         boolean beginSource(Source source, BlockPos pos) {

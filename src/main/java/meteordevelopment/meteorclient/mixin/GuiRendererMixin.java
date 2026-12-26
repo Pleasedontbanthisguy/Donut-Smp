@@ -95,6 +95,9 @@ public abstract class GuiRendererMixin {
 
             widgetScreen.renderCustom(graphics, mouseX, mouseY, guiDelta);
             guiRenderer.render();
+
+            graphics = new GuiGraphicsExtractor(mc, renderState, mouseX, mouseY);
+            if (widgetScreen.renderCustomTooltip(graphics, mouseX, mouseY, guiDelta)) guiRenderer.render();
         }
     }
 }

@@ -8,6 +8,7 @@ package meteordevelopment.meteorclient.systems.modules.render;
 import net.minecraft.world.level.chunk.DataLayer;
 
 import java.util.BitSet;
+import java.util.ArrayList;
 import java.util.List;
 
 public final class UnloadedLightReportsTest {
@@ -46,6 +47,84 @@ public final class UnloadedLightReportsTest {
             "truncated payload cannot create a false report");
         check(UnloadedLightReports.decode(bits(), bits(2), List.of(), -4, 2, 10).sections().isEmpty(),
             "ignore sections outside the light engine range");
+        testPendingQueue();
+        testBurstAndBudgets();
+    }
+
+    private static void testPendingQueue() {
+        var queue = new UnloadedLightReports.PendingQueue(2);
+        var reports = new ArrayList<UnloadedLightReports.Report>();
+        byte[] light = new byte[2048];
+        light[0] = (byte) 0xf3;
+        queue.offer(-2, 3, bits(0), bits(), List.of(light), -4, 1, 10, 10);
+        light[0] = 0; // The deferred sample must not depend on a mutable packet array.
+        queue.offer(4, 5, bits(), bits(0), List.of(), 7, 1, 10, 11);
+        check(queue.drain(1, 12, 100, reports::add) == 1 && queue.size() == 1,
+            "draining respects the budget and leaves the rest queued");
+        check(reports.getFirst().equals(new UnloadedLightReports.Report(
+            new UnloadedLightReports.Position(-2, -4, 3), 2, 15, 10)),
+            "the queue retains the received array, coordinates and timestamp");
+        queue.drain(10, 12, 100, reports::add);
+        check(reports.getLast().litCells() == 0 && reports.getLast().receivedAt() == 11,
+            "empty sections remain explicit clearing reports");
+
+        queue.offer(0, 0, bits(0), bits(), List.of(new byte[2048]), 0, 1, 10, 20);
+        queue.offer(1, 0, bits(0), bits(), List.of(new byte[2048]), 0, 1, 10, 21);
+        byte[] replacement = new byte[2048];
+        replacement[0] = 7;
+        queue.offer(0, 0, bits(0), bits(0), List.of(replacement), 0, 1, 10, 22);
+        reports.clear();
+        queue.drain(10, 23, 100, reports::add);
+        check(reports.size() == 2 && reports.getFirst().position().chunkX() == 1
+            && reports.getLast().position().chunkX() == 0 && reports.getLast().maximum() == 7,
+            "a newer same-section report replaces the older one and follows earlier reports");
+
+        queue.offer(0, 0, bits(0), bits(), List.of(replacement), 0, 1, 10, 24);
+        queue.offer(0, 0, bits(), bits(0), List.of(), 0, 1, 10, 25);
+        reports.clear();
+        queue.drain(1, 26, 100, reports::add);
+        check(reports.size() == 1 && reports.getFirst().litCells() == 0 && reports.getFirst().receivedAt() == 25,
+            "a newer empty report supersedes an unprocessed lit section");
+
+        queue.offer(0, 0, bits(), bits(0), List.of(), 0, 1, 10, 30);
+        queue.offer(1, 0, bits(), bits(0), List.of(), 0, 1, 10, 31);
+        queue.offer(2, 0, bits(), bits(0), List.of(), 0, 1, 10, 32);
+        reports.clear();
+        queue.drain(10, 33, 100, reports::add);
+        check(reports.size() == 2 && reports.getFirst().position().chunkX() == 1,
+            "capacity evicts the oldest queued section");
+        queue.offer(0, 0, bits(), bits(0), List.of(), 0, 1, 10, 40);
+        reports.clear();
+        check(queue.drain(1, 50, 10, reports::add) == 1 && reports.isEmpty(),
+            "expired queued reports consume work without creating fresh markers");
+        queue.offer(0, 0, bits(), bits(0), List.of(), 0, 1, 10, 50);
+        queue.clear();
+        check(queue.size() == 0, "clearing drops pending world observations");
+    }
+
+    private static void testBurstAndBudgets() {
+        var queue = new UnloadedLightReports.PendingQueue(256);
+        var mask = new BitSet();
+        mask.set(0, 130);
+        var arrays = new ArrayList<byte[]>();
+        for (int i = 0; i < 130; i++) {
+            byte[] data = new byte[2048];
+            if (i == 129) data[0] = 5;
+            arrays.add(data);
+        }
+        check(queue.offer(2, 3, mask, bits(), arrays, -5, 130, 256, 1) == 130,
+            "a burst within the offer budget is retained");
+        var reports = new ArrayList<UnloadedLightReports.Report>();
+        check(queue.drain(128, 2, 100, reports::add) == 128 && queue.size() == 2,
+            "sections past a single tick's budget are deferred");
+        queue.drain(128, 3, 100, reports::add);
+        check(reports.size() == 130 && reports.getLast().position().sectionY() == 124
+            && reports.getLast().maximum() == 5, "the deferred final section is decoded correctly");
+        check(queue.offer(0, 0, mask, bits(), arrays, 0, 130, 3, 4) == 3 && queue.size() == 3,
+            "offer work is bounded during excessive packet bursts");
+        queue.clear();
+        check(queue.offer(0, 0, bits(0, 1), bits(), List.of(new byte[2], new byte[2048]), 0, 2, 5, 5) == 2
+            && queue.size() == 1, "invalid sections consume budget without shifting valid data");
     }
 
     private static BitSet bits(int... values) {

@@ -18,7 +18,10 @@ final class ESPOverlay {
     private final Color fill = new Color();
     private final Color shadow = new Color();
     private final Color keyline = new Color();
+    private final Color meterTrack = new Color();
+    private final Color meterFill = new Color();
     private final double[] segments = new double[32];
+    private final double[] meter = new double[5];
     private int size;
 
     void reset() { size = 0; }
@@ -30,8 +33,9 @@ final class ESPOverlay {
 
     int size() { return size; }
 
-    void addBox(double left, double top, double right, double bottom, Color color) {
+    void addBox(double left, double top, double right, double bottom, Color color, double health) {
         add(left, top, right, bottom, color, false);
+        markers.get(size - 1).health = health;
     }
 
     void addArrow(double x, double y, double dx, double dy, Color color) {
@@ -49,7 +53,8 @@ final class ESPOverlay {
         marker.arrow = arrow;
     }
 
-    void render(Renderer2D renderer, ShapeMode shape, double opacity, boolean corners, boolean contrast) {
+    void render(Renderer2D renderer, ShapeMode shape, double opacity, boolean corners, boolean contrast,
+                double screenWidth, double screenHeight) {
         if (size == 0) return;
         renderer.begin();
 
@@ -78,7 +83,37 @@ final class ESPOverlay {
             drawLayer(renderer, marker, lines, 1, marker.color);
         }
 
+        for (int i = 0; i < size; i++) {
+            Marker marker = markers.get(i);
+            if (marker.arrow || marker.color.a == 0 || !healthMeter(marker.x1, marker.y1, marker.x2, marker.y2,
+                screenWidth, screenHeight, marker.health, meter)) continue;
+            meterTrack.set(0, 0, 0, marker.color.a * 4 / 5);
+            meterFill.set(98, 216, 147, marker.color.a);
+            renderer.quad(meter[0], meter[1], 4, meter[2] - meter[1], meterTrack);
+            if (meter[4] > meter[3]) renderer.quad(meter[0] + 1, meter[3], 2, meter[4] - meter[3], meterFill);
+        }
+
         renderer.render();
+    }
+
+    // Returns the clipped track and fill. Health is measured against the whole box, even if it crosses the viewport.
+    static boolean healthMeter(double left, double top, double right, double bottom, double width, double height,
+                               double health, double[] result) {
+        if (!Double.isFinite(left) || !Double.isFinite(top) || !Double.isFinite(right) || !Double.isFinite(bottom)
+            || !Double.isFinite(width) || !Double.isFinite(height) || !Double.isFinite(health)
+            || width <= 0 || height <= 0 || right < left || !Double.isFinite(bottom - top) || bottom - top < 8 || left > width || right < 0
+            || bottom <= 0 || top >= height) return false;
+        double x = left - 6;
+        if (x < 0) x = right + 2;
+        if (x < 0 || x + 4 > width) return false;
+        double trackTop = Math.max(0, top), trackBottom = Math.min(height, bottom);
+        double fillTop = bottom - Math.clamp(health, 0, 1) * (bottom - top);
+        result[0] = x;
+        result[1] = trackTop;
+        result[2] = trackBottom;
+        result[3] = Math.clamp(fillTop, trackTop, trackBottom);
+        result[4] = trackBottom;
+        return trackBottom > trackTop;
     }
 
     private void drawLayer(Renderer2D renderer, Marker marker, int lines, int thickness, Color color) {
@@ -103,6 +138,7 @@ final class ESPOverlay {
     private static final class Marker {
         private final Color color = new Color();
         private double x1, y1, x2, y2;
+        private double health;
         private boolean arrow;
     }
 }

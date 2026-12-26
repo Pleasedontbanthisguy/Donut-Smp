@@ -6,6 +6,7 @@ package meteordevelopment.meteorclient.systems.modules.render;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Random;
 import java.util.UUID;
@@ -17,6 +18,7 @@ public final class ESPLastSeenBrowserTest {
         filteringAndRange();
         sortingAndTies();
         lifetimeAndClock();
+        orderedExpiration();
         paginationAndImmutability();
         invalidAndNonFiniteValues();
         randomizedReference();
@@ -63,6 +65,46 @@ public final class ESPLastSeenBrowserTest {
         catch (UnsupportedOperationException expected) { }
         try { page.entries().clear(); throw new AssertionError("page mutable"); }
         catch (UnsupportedOperationException expected) { }
+    }
+
+    private static void orderedExpiration() {
+        var sightings = new LinkedHashMap<UUID, ESP.LastSeen>();
+        sightings.putLast(id(1), sighting(0));
+        sightings.putLast(id(2), sighting(5));
+        sightings.putLast(id(3), sighting(10));
+        sightings.putLast(id(1), sighting(12));
+        ESP.expireLastSeen(sightings, 15, 10);
+        check(List.copyOf(sightings.keySet()).equals(List.of(id(3), id(1))),
+            "expiry includes the boundary and keeps a reobserved entity in recent order");
+        ESP.expireLastSeen(sightings, 15, 0);
+        check(sightings.size() == 2, "zero lifetime keeps all sightings");
+        ESP.expireLastSeen(sightings, 30, 10);
+        check(sightings.isEmpty(), "all expired sightings are removed");
+
+        sightings.putLast(id(1), sighting(Long.MAX_VALUE - 5));
+        sightings.putLast(id(2), sighting(Long.MIN_VALUE + 1));
+        ESP.expireLastSeen(sightings, Long.MIN_VALUE + 4, 8);
+        check(List.copyOf(sightings.keySet()).equals(List.of(id(2))), "monotonic clock wrap preserves age comparisons");
+
+        Random random = new Random(58174);
+        for (int run = 0; run < 100; run++) {
+            sightings.clear();
+            long time = 0;
+            for (int i = 0; i < 300; i++) {
+                time += random.nextInt(4);
+                sightings.putLast(id(random.nextInt(100)), sighting(time));
+            }
+            long now = time + random.nextInt(20), lifetime = random.nextInt(100) + 1;
+            var expected = new LinkedHashMap<>(sightings);
+            expected.values().removeIf(s -> now - s.seenAt() >= lifetime);
+            ESP.expireLastSeen(sightings, now, lifetime);
+            check(sightings.equals(expected) && List.copyOf(sightings.keySet()).equals(List.copyOf(expected.keySet())),
+                "ordered expiry must match a full scan and retain order");
+        }
+    }
+
+    private static ESP.LastSeen sighting(long time) {
+        return new ESP.LastSeen(null, "test", null, time);
     }
 
     private static void invalidAndNonFiniteValues() {

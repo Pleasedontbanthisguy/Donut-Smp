@@ -36,6 +36,7 @@ import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.EventHandler;
 import meteordevelopment.meteorclient.utils.world.StorageBlocks;
+import meteordevelopment.meteorclient.utils.world.SharedScanScheduler;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
@@ -60,7 +61,6 @@ import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.joml.Vector3d;
 
 import java.io.IOException;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumMap;
@@ -71,6 +71,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.StringJoiner;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntUnaryOperator;
 
 /** Incrementally indexes evidence in loaded chunks; none of the clues prove who made a structure. */
 public class ChunkInsights extends Module {
@@ -78,6 +79,8 @@ public class ChunkInsights extends Module {
     private static final int MIN_BUILDING_MATERIALS = 8;
     private static final Kind[] ACTIVITY_LABEL_ORDER = { Kind.STORAGE, Kind.BUILD, Kind.CIRCUIT, Kind.FARM, Kind.BUILDING_MATERIAL,
         Kind.DEEP_TUNNEL, Kind.TUNNEL, Kind.COVERED, Kind.SHAFT, Kind.LIGHT, Kind.WATER };
+    private final IntUnaryOperator sharedScan = this::scanScheduled;
+    private final Runnable scanFinished = this::finishScheduledScan;
     private final ChunkCircleGeometry circleGeometry = new ChunkCircleGeometry();
     private final SettingGroup general = settings.getDefaultGroup();
     private final SettingGroup display = settings.createGroup("Display");
@@ -87,8 +90,11 @@ public class ChunkInsights extends Module {
         .name("view").description("Choose activity clues, underground points of interest, or storage.")
         .defaultValue(View.Activity).build());
     private final Setting<Integer> budget = general.add(new IntSetting.Builder()
-        .name("blocks-per-tick").description("Maximum block positions scanned per client tick.")
+        .name("blocks-per-tick").description("Maximum block positions scanned per client tick. Shares a combined limit with Storage ESP's block-state scan.")
         .defaultValue(8192).range(256, 65536).sliderRange(256, 32768).build());
+    private final Setting<Boolean> prioritizeCamera = general.add(new BoolSetting.Builder()
+        .name("prioritize-camera-scans").description("Scan queued chunks near the camera sooner while still processing older scans.")
+        .defaultValue(false).build());
     private final Setting<Integer> markerLimit = general.add(new IntSetting.Builder()
         .name("markers-per-kind-per-chunk").description("Maximum drawn examples of each kind per chunk; scores still count every match. Rescans loaded chunks when changed.")
         .defaultValue(64).range(1, 2048).sliderRange(1, 256).onChanged(_ -> rescanAll()).build());
@@ -117,12 +123,36 @@ public class ChunkInsights extends Module {
     private final Setting<Boolean> packetCounter = display.add(new BoolSetting.Builder()
         .name("packet-counter").description("Shows the scan summary. Expert detail also shows the received packet count.")
         .defaultValue(true).build());
+    private final Setting<SummaryCorner> summaryCorner = display.add(new EnumSetting.Builder<SummaryCorner>()
+        .name("summary-corner").description("Choose which screen corner holds the scan summary.")
+        .defaultValue(SummaryCorner.BottomLeft).visible(packetCounter::get).build());
+    private final Setting<Integer> summaryInsetX = display.add(new IntSetting.Builder()
+        .name("summary-inset-x").description("Horizontal distance from the selected screen edge, in GUI pixels.")
+        .defaultValue(4).range(0, 4096).sliderRange(0, 800).visible(packetCounter::get).build());
+    private final Setting<Integer> summaryInsetY = display.add(new IntSetting.Builder()
+        .name("summary-inset-y").description("Vertical distance from the selected screen edge, in GUI pixels.")
+        .defaultValue(48).range(0, 4096).sliderRange(0, 800).visible(packetCounter::get).build());
     private final Setting<Boolean> labels = display.add(new BoolSetting.Builder()
         .name("clue-labels").description("Labels each detected pattern or point of interest once per chunk.")
         .defaultValue(true).build());
     private final Setting<Boolean> activityGrid = display.add(new BoolSetting.Builder()
         .name("activity-grid").description("Show nearby loaded chunk clue scores and scan status; scores are not proof of a base.")
         .defaultValue(false).visible(() -> view.get() == View.Activity).build());
+    private final Setting<Integer> gridRadius = display.add(new IntSetting.Builder()
+        .name("activity-grid-radius").description("Chunks in each direction around the camera. Lower values make the panel smaller without changing scans.")
+        .defaultValue(4).range(1, 4).sliderRange(1, 4).visible(activityGrid::get).build());
+    private final Setting<Boolean> gridLegend = display.add(new BoolSetting.Builder()
+        .name("activity-grid-legend").description("Show the grid's scan-state and score legend.")
+        .defaultValue(true).visible(activityGrid::get).build());
+    private final Setting<Boolean> gridCompass = display.add(new BoolSetting.Builder()
+        .name("activity-grid-camera-heading").description("Show the camera's facing direction in the north-up grid header.")
+        .defaultValue(true).visible(activityGrid::get).build());
+    private final Setting<Boolean> gridShowZero = display.add(new BoolSetting.Builder()
+        .name("activity-grid-show-zero-scores").description("Show 0 in completed chunks with no score. Blank cells still represent completed scans.")
+        .defaultValue(false).visible(activityGrid::get).build());
+    private final Setting<Boolean> hidePanelsInMenus = display.add(new BoolSetting.Builder()
+        .name("hide-panels-in-menus").description("Hide the activity grid and scan summary while a menu or chat is open.")
+        .defaultValue(false).build());
     private final Setting<Integer> gridX = display.add(new IntSetting.Builder()
         .name("activity-grid-x").description("Grid distance from the left edge.")
         .defaultValue(4).range(0, 4096).sliderRange(0, 800).visible(activityGrid::get).build());
@@ -184,7 +214,7 @@ public class ChunkInsights extends Module {
     private final Map<ChunkPos, Work> work = new HashMap<>();
     private final Map<ChunkPos, Result> results = new HashMap<>();
     private final Map<ChunkPos, BaseLeadClusters.Snapshot> leadCells = new HashMap<>();
-    private final ArrayDeque<Work> queue = new ArrayDeque<>();
+    private final CameraChunkQueue<ChunkPos, Work> queue = new CameraChunkQueue<>();
     private final AtomicLong packets = new AtomicLong();
     private final Vector3d labelPos = new Vector3d();
     private final WorldMarkerLabelLayout labelLayout = new WorldMarkerLabelLayout();
@@ -306,8 +336,6 @@ public class ChunkInsights extends Module {
         if (level == null) return;
         // A full packet can replace a chunk in place while a scan is in progress.
         ChunkPos pos = event.chunk().getPos();
-        Work old = work.get(pos);
-        if (old != null && old.queued) queue.remove(old);
         forgetLoadedChunk(pos);
         previewStorage(event.chunk(), null, null);
         schedule(event.chunk());
@@ -351,13 +379,13 @@ public class ChunkInsights extends Module {
             if (clearedAreaActive()) leadOverlayState.chunkChanged(pos);
             return;
         }
-        if (existing != null && existing.queued) queue.remove(existing);
         forgetLoadedChunk(pos);
         if (deepTunnels.get()) scheduleNeighbors(pos, -1, 1, -1, 1);
     }
 
     private void forgetLoadedChunk(ChunkPos pos) {
         Work removed = work.remove(pos);
+        if (removed != null) queue.remove(pos, removed);
         if (removed != null && removed == active) active = null;
         results.remove(pos);
         removeLeadCells(pos);
@@ -417,7 +445,7 @@ public class ChunkInsights extends Module {
         Work entry = work.get(pos);
         if (entry != null && entry.chunk == chunk) {
             if (entry == active) entry.dirty = true;
-            else if (!entry.queued) { entry.queued = true; queue.addLast(entry); }
+            else if (!entry.queued) { entry.queued = true; queue.add(pos, entry); }
             return;
         }
         // A fresh chunk may already have a storage preview; discard results only on replacement.
@@ -426,7 +454,7 @@ public class ChunkInsights extends Module {
         entry = new Work(chunk);
         entry.queued = true;
         work.put(pos, entry);
-        queue.addLast(entry);
+        queue.add(pos, entry);
     }
 
     static void prepareScheduledResult(Map<ChunkPos, Result> results, ChunkPos pos, boolean replacing) {
@@ -477,12 +505,23 @@ public class ChunkInsights extends Module {
             }
             for (ChunkPos pos : unloaded) forgetLoadedChunk(pos);
             if (deepTunnels.get()) for (ChunkPos pos : unloaded) scheduleNeighbors(pos, -1, 1, -1, 1);
-            if (!unloaded.isEmpty()) queue.removeIf(entry -> work.get(entry.chunk.getPos()) != entry);
         }
-        int remaining = budget.get();
+        SharedScanScheduler.submit(SharedScanScheduler.Source.CHUNK_INSIGHTS, budget.get(), sharedScan, scanFinished);
+    }
+
+    private int scanScheduled(int allowance) {
+        if (!isActive() || level == null || level != mc.level) return 0;
+        int remaining = allowance;
         while (remaining > 0) {
             if (active == null) {
-                active = queue.pollFirst();
+                if (prioritizeCamera.get()) {
+                    var camera = mc.gameRenderer.mainCamera().position();
+                    active = queue.poll(true, entry -> {
+                        double dx = entry.chunk.getPos().getMiddleBlockX() - camera.x;
+                        double dz = entry.chunk.getPos().getMiddleBlockZ() - camera.z;
+                        return dx * dx + dz * dz;
+                    });
+                } else active = queue.poll(false, null);
                 if (active == null) break;
                 active.queued = false;
                 if (work.get(active.chunk.getPos()) != active || loaded(active.chunk.getPos()) != active.chunk) { active = null; continue; }
@@ -507,10 +546,15 @@ public class ChunkInsights extends Module {
                 }
                 Work finished = active;
                 active = null;
-                if (finished.dirty) { finished.dirty = false; finished.queued = true; queue.addLast(finished); }
+                if (finished.dirty) { finished.dirty = false; finished.queued = true; queue.add(finished.chunk.getPos(), finished); }
             }
         }
-        leadOverlayState.tick(wantsBaseLeadOverlay() && view.get() == View.Activity, clearedAreaActive(), this::currentBaseLeads);
+        return allowance - remaining;
+    }
+
+    private void finishScheduledScan() {
+        if (isActive() && level != null && level == mc.level)
+            leadOverlayState.tick(wantsBaseLeadOverlay() && view.get() == View.Activity, clearedAreaActive(), this::currentBaseLeads);
     }
 
     private void remember(ChunkPos pos, Result result, boolean preview) {
@@ -898,9 +942,12 @@ public class ChunkInsights extends Module {
         if (mc.player == null || level != mc.level) return;
         labelLayout.clear();
         if (labels.get() && declutterLabels.get() && avoidHudLabels.get()) WorldMarkerHudSpace.reserve(labelLayout, event.graphics);
-        if (activityGrid.get() && view.get() == View.Activity && !mc.gameRenderer.gameRenderState().guiRenderState.isHudHidden) drawActivityGrid(event);
-        boolean reserveSummary = labels.get() && declutterLabels.get() && packetCounter.get();
-        if (reserveSummary) drawSummary(event);
+        boolean showHud = showHudPanels(mc.gameRenderer.gameRenderState().guiRenderState.isHudHidden,
+            mc.gui.screen() != null, hidePanelsInMenus.get());
+        SummaryPanel summary = showHud && packetCounter.get() ? prepareSummary(event) : null;
+        if (activityGrid.get() && view.get() == View.Activity && showHud) drawActivityGrid(event, summary);
+        boolean reserveSummary = labels.get() && declutterLabels.get() && summary != null;
+        if (reserveSummary) drawSummary(event, summary);
         if (labels.get()) {
             boolean focused = focusingLeads();
             if (wantsBaseLeadOverlay() && view.get() == View.Activity) {
@@ -974,20 +1021,48 @@ public class ChunkInsights extends Module {
                 }
             }
         }
-        if (packetCounter.get() && !reserveSummary) drawSummary(event);
+        if (summary != null && !reserveSummary) drawSummary(event, summary);
     }
 
-    private void drawActivityGrid(Render2DEvent event) {
-        final int cellWidth = 14, cellHeight = 12, width = 9 * cellWidth + 8, height = 9 * cellHeight + 48;
+    private void drawActivityGrid(Render2DEvent event, SummaryPanel summary) {
+        final int cellWidth = ChunkActivityGrid.CELL_WIDTH, cellHeight = ChunkActivityGrid.CELL_HEIGHT;
+        String title = "Chunk scores (N up)", firstLegend = "? unloaded  . scanning";
+        String secondLegend = gridShowZero.get() ? "~ preview  + >99" : "~ preview  blank 0  + >99";
+        String storageLegend = "Storage", scoreLegend = "Score " + Math.max(1, minimumScore.get()) + "+";
+        int titleWidth = mc.font.width(title), contentWidth = titleWidth;
+        if (gridLegend.get()) contentWidth = Math.max(contentWidth, Math.max(mc.font.width(firstLegend),
+            Math.max(mc.font.width(secondLegend), mc.font.width(storageLegend) + 10 + mc.font.width(scoreLegend))));
+        int badgeWidth = 0;
+        if (gridCompass.get()) {
+            badgeWidth = mc.font.width("View: ?");
+            for (String direction : ChunkActivityGrid.viewHeadings()) badgeWidth = Math.max(badgeWidth, mc.font.width(direction));
+            badgeWidth += 6;
+        }
         final int bottomInset = 40;
-        if (event.screenWidth < width + 8 || event.screenHeight < height + bottomInset + 8) return;
-        int left = Math.min(gridX.get(), event.screenWidth - width), top = Math.min(gridY.get(), event.screenHeight - height - bottomInset);
+        var gridLayout = ChunkActivityGrid.displayLayout(gridRadius.get(), gridLegend.get(), contentWidth, titleWidth,
+            badgeWidth, gridCompass.get(), event.screenWidth, event.screenHeight, bottomInset);
+        var dimensions = gridLayout.grid();
+        int side = dimensions.side(), radius = dimensions.radius(), width = dimensions.width(), height = dimensions.height();
+        if (!ChunkActivityGrid.fits(dimensions, event.screenWidth, event.screenHeight, bottomInset)) return;
+        SummaryPosition position = gridPosition(gridX.get(), gridY.get(), event.screenWidth, event.screenHeight,
+            width, height, bottomInset, summary == null ? null : summary.position(),
+            summary == null ? 0 : summary.width(), summary == null ? 0 : summary.height());
+        int left = position.x(), top = position.y();
         event.graphics.fill(left, top, left + width, top + height, 0xE0181B21);
-        event.graphics.text(mc.font, "Chunk scores (N up)", left + 4, top + 4, 0xFFE7F4F6);
-        var camera = mc.gameRenderer.mainCamera().position();
+        event.graphics.fill(left + 1, top + 1, left + width - 1, top + 15, 0xE02B414A);
+        event.graphics.fill(left, top, left + 2, top + height, 0xFF5C9DA5);
+        event.graphics.text(mc.font, title, left + 4, top + 4, 0xFFE7F4F6);
+        var cameraView = mc.gameRenderer.mainCamera();
+        if (gridLayout.compass()) {
+            String heading = ChunkActivityGrid.cameraHeading(cameraView.yRot());
+            int badgeX = left + width - 4 - badgeWidth;
+            event.graphics.fill(badgeX, top + 2, badgeX + badgeWidth, top + 14, 0xFF18333D);
+            event.graphics.text(mc.font, heading, badgeX + 3, top + 4, 0xFFABEEF0);
+        }
+        var camera = cameraView.position();
         int centerX = Mth.floor(camera.x) >> 4, centerZ = Mth.floor(camera.z) >> 4;
-        for (int row = 0; row < 9; row++) for (int column = 0; column < 9; column++) {
-            ChunkPos pos = new ChunkPos(centerX + column - 4, centerZ + row - 4);
+        for (int row = 0; row < side; row++) for (int column = 0; column < side; column++) {
+            ChunkPos pos = new ChunkPos(centerX + column - radius, centerZ + row - radius);
             LevelChunk chunk = loaded(pos);
             Work scan = work.get(pos);
             Result result = results.get(pos);
@@ -995,24 +1070,31 @@ public class ChunkInsights extends Module {
             boolean pending = scan != null && (scan.queued || scan == active || scan.dirty);
             var value = ChunkActivityGrid.cell(chunk != null, current, pending, result != null && result.partial,
                 result == null ? 0 : result.score, result == null ? 0 : result.storage);
-            int x = left + 4 + column * cellWidth, y = top + 16 + row * cellHeight;
+            int x = left + dimensions.gridOffset() + column * cellWidth, y = top + 16 + row * cellHeight;
             event.graphics.fill(x, y, x + cellWidth - 1, y + cellHeight - 1, ChunkActivityGrid.color(value, minimumScore.get()));
-            String text = ChunkActivityGrid.text(value);
-            event.graphics.text(mc.font, text, x + (cellWidth - 1 - mc.font.width(text)) / 2, y + 1, 0xFFF5F7F8);
+            String text = ChunkActivityGrid.text(value, gridShowZero.get());
+            if (!text.isEmpty()) event.graphics.text(mc.font, text, x + (cellWidth - 1 - mc.font.width(text)) / 2, y + 1, 0xFFF5F7F8);
             if (value.storage()) event.graphics.fill(x, y + cellHeight - 2, x + cellWidth - 1, y + cellHeight - 1, 0xFF80F0F5);
-            if (row == 4 && column == 4) event.graphics.fill(x, y + cellHeight - 1, x + cellWidth - 1, y + cellHeight, 0xFFFFFFFF);
+            if (row == radius && column == radius) event.graphics.fill(x, y + cellHeight - 1, x + cellWidth - 1, y + cellHeight, 0xFFFFFFFF);
         }
-        int legendY = top + 16 + 9 * cellHeight + 2;
-        event.graphics.text(mc.font, "? unloaded  . scanning", left + 4, legendY, 0xFFE2E8EA);
-        event.graphics.text(mc.font, "~ preview  + >99", left + 4, legendY + 10, 0xFFE2E8EA);
-        event.graphics.text(mc.font, "Cyan storage  orange score", left + 4, legendY + 20, 0xFFE2E8EA);
+        if (gridLegend.get()) {
+            int legendY = top + 16 + side * cellHeight + 2;
+            event.graphics.text(mc.font, firstLegend, left + 4, legendY, 0xFFE2E8EA);
+            event.graphics.text(mc.font, secondLegend, left + 4, legendY + 10, 0xFFE2E8EA);
+            event.graphics.text(mc.font, storageLegend, left + 4, legendY + 20, 0xFF80F0F5);
+            event.graphics.text(mc.font, scoreLegend, left + 4 + mc.font.width(storageLegend) + 10, legendY + 20, 0xFFFFB96A);
+        }
         if (labels.get() && declutterLabels.get()) {
             double scale = mc.getWindow().getGuiScale();
             labelLayout.reserve(left * scale, top * scale, width * scale, height * scale);
         }
     }
 
-    private void drawSummary(Render2DEvent event) {
+    static boolean showHudPanels(boolean hudHidden, boolean menuOpen, boolean hideInMenus) {
+        return !hudHidden && !(menuOpen && hideInMenus);
+    }
+
+    private SummaryPanel prepareSummary(Render2DEvent event) {
         View current = view.get();
         boolean expert = detail.get() == Detail.Expert;
         int queued = queue.size() + (active == null ? 0 : 1);
@@ -1031,8 +1113,8 @@ public class ChunkInsights extends Module {
                 lines.add("Possible activity across chunk edges.");
                 lines.add("Natural or generated features can match.");
             } else {
-                lines.add(queued > 0 ? "Scanning loaded terrain..."
-                    : results.isEmpty() ? "Waiting for terrain to scan." : "No matching chunks in scanned terrain.");
+                lines.add(queued > 0 ? "Scanning loaded chunks..."
+                    : results.isEmpty() ? "Waiting for loaded chunks." : "No scanned matches.");
             }
         } else {
             String chunks = matching == 1 ? "1 chunk" : matching + " chunks";
@@ -1071,10 +1153,10 @@ public class ChunkInsights extends Module {
         }
 
         int maxWidth = event.screenWidth - 16;
-        if (maxWidth < 20) return;
+        if (maxWidth < 20) return null;
         int lineHeight = mc.font.lineHeight + 2;
         int visibleLines = Math.min(lines.size(), Math.max(0, (event.screenHeight - 16) / lineHeight));
-        if (visibleLines == 0) return;
+        if (visibleLines == 0) return null;
         int width = 0;
         for (int i = 0; i < visibleLines; i++) {
             String line = lines.get(i);
@@ -1084,19 +1166,89 @@ public class ChunkInsights extends Module {
             }
             width = Math.max(width, mc.font.width(line));
         }
-        event.graphics.fill(4, 4, 12 + width, 12 + visibleLines * lineHeight, 0xD0181B21);
+        int panelWidth = width + 8, panelHeight = 8 + visibleLines * lineHeight;
+        SummaryPosition position = summaryPosition(summaryCorner.get(), summaryInsetX.get(), summaryInsetY.get(),
+            event.screenWidth, event.screenHeight, panelWidth, panelHeight);
+        return new SummaryPanel(lines, visibleLines, lineHeight, position, panelWidth, panelHeight);
+    }
+
+    private void drawSummary(Render2DEvent event, SummaryPanel summary) {
+        var lines = summary.lines();
+        int visibleLines = summary.visibleLines(), lineHeight = summary.lineHeight();
+        int panelWidth = summary.width(), panelHeight = summary.height();
+        SummaryPosition position = summary.position();
+        int left = position.x(), top = position.y();
+        event.graphics.fill(left, top, left + panelWidth, top + panelHeight, 0xD0181B21);
         if (markerStyle.get() == MarkerStyle.Atlas) {
-            event.graphics.fill(4, 4, 6, 12 + visibleLines * lineHeight, chunkColor.get().getPacked());
-            event.graphics.fill(6, 4, 12 + width, 7 + lineHeight, 0x483C5969);
+            event.graphics.fill(left, top, left + 2, top + panelHeight, chunkColor.get().getPacked());
+            event.graphics.fill(left + 2, top, left + panelWidth, top + 3 + lineHeight, 0x483C5969);
         }
         if (labels.get() && declutterLabels.get()) {
             double scale = mc.getWindow().getGuiScale();
-            labelLayout.reserve(4 * scale, 4 * scale, (width + 8) * scale, (8 + visibleLines * lineHeight) * scale);
+            labelLayout.reserve(left * scale, top * scale, panelWidth * scale, panelHeight * scale);
         }
         for (int i = 0; i < visibleLines; i++) {
-            event.graphics.text(mc.font, lines.get(i), 8, 8 + i * lineHeight,
+            event.graphics.text(mc.font, lines.get(i), left + 4, top + 4 + i * lineHeight,
                 i == 0 ? chunkColor.get().getPacked() : 0xFFF0F2F5);
         }
+    }
+
+    record SummaryPosition(int x, int y) {}
+
+    private record SummaryPanel(List<String> lines, int visibleLines, int lineHeight,
+                                SummaryPosition position, int width, int height) {}
+
+    /** Keep the requested position when possible, otherwise use the closest clear position. */
+    static SummaryPosition gridPosition(int requestedX, int requestedY, int screenWidth, int screenHeight,
+                                        int width, int height, int bottomInset, SummaryPosition summary,
+                                        int summaryWidth, int summaryHeight) {
+        int maxX = Math.max(0, screenWidth - width);
+        int maxY = Math.max(0, screenHeight - height - bottomInset);
+        int originX = Math.clamp(requestedX, 0, maxX), originY = Math.clamp(requestedY, 0, maxY);
+        SummaryPosition original = new SummaryPosition(originX, originY);
+        if (summary == null || summaryWidth <= 0 || summaryHeight <= 0) return original;
+        if (gridClear(originX, originY, width, height, summary, summaryWidth, summaryHeight, 0)) return original;
+
+        SummaryPosition withGap = findClearGrid(original, maxX, maxY, width, height, summary, summaryWidth, summaryHeight, 3);
+        if (withGap != null) return withGap;
+        SummaryPosition touching = findClearGrid(original, maxX, maxY, width, height, summary, summaryWidth, summaryHeight, 0);
+        // On very small screens the existing position is preferable to silently hiding the grid.
+        return touching == null ? original : touching;
+    }
+
+    private static SummaryPosition findClearGrid(SummaryPosition original, int maxX, int maxY, int width, int height,
+                                                 SummaryPosition summary, int summaryWidth, int summaryHeight, int gap) {
+        int originX = original.x(), originY = original.y();
+        int[] xs = {originX, summary.x() - width - gap, summary.x() + summaryWidth + gap, 0, maxX};
+        int[] ys = {originY, summary.y() - height - gap, summary.y() + summaryHeight + gap, 0, maxY};
+        SummaryPosition best = null;
+        double bestDistance = Double.POSITIVE_INFINITY;
+        for (int x : xs) for (int y : ys) {
+            x = Math.clamp(x, 0, maxX);
+            y = Math.clamp(y, 0, maxY);
+            if (!gridClear(x, y, width, height, summary, summaryWidth, summaryHeight, gap)) continue;
+            double dx = (double) x - originX, dy = (double) y - originY;
+            double distance = dx * dx + dy * dy;
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = new SummaryPosition(x, y);
+            }
+        }
+        return best;
+    }
+
+    private static boolean gridClear(int x, int y, int width, int height, SummaryPosition summary,
+                                     int summaryWidth, int summaryHeight, int gap) {
+        return (long) x + width + gap <= summary.x() || (long) summary.x() + summaryWidth + gap <= x
+            || (long) y + height + gap <= summary.y() || (long) summary.y() + summaryHeight + gap <= y;
+    }
+
+    static SummaryPosition summaryPosition(SummaryCorner corner, int insetX, int insetY, int screenWidth,
+                                           int screenHeight, int panelWidth, int panelHeight) {
+        int maxX = Math.max(0, screenWidth - panelWidth), maxY = Math.max(0, screenHeight - panelHeight);
+        int x = Math.clamp(insetX, 0, maxX), y = Math.clamp(insetY, 0, maxY);
+        return new SummaryPosition(corner == SummaryCorner.TopRight || corner == SummaryCorner.BottomRight ? maxX - x : x,
+            corner == SummaryCorner.BottomLeft || corner == SummaryCorner.BottomRight ? maxY - y : y);
     }
 
     static String activityLabel(Result result) {
@@ -1414,7 +1566,24 @@ public class ChunkInsights extends Module {
     @Override
     public String getInfoString() { return results.values().stream().filter(result -> !result.partial).count() + " chunks"; }
 
+    /** Exposes aggregate scan coverage without exporting stored clue locations. */
+    public void appendTroubleshootingReport(StringBuilder out) {
+        out.append("\nChunk Insights: ").append(isActive() ? "enabled" : "disabled")
+            .append(" | view: ").append(view.get()).append(" | base leads: ").append(baseLeads.get())
+            .append(" | activity grid: ").append(activityGrid.get()).append('\n');
+        if (!isActive() || mc.level == null || level != mc.level) {
+            out.append("Current-world scan state unavailable.\n");
+            return;
+        }
+        long completed = results.values().stream().filter(result -> !result.partial).count();
+        out.append("Tracked completed/partial scans: ").append(completed).append('/')
+            .append(results.size() - completed).append(" | queued: ").append(queue.size())
+            .append(" | active scan: ").append(active != null).append(" | seed pending: ").append(seed).append('\n');
+        out.append("Packet callbacks observed: ").append(packets.get()).append('\n');
+    }
+
     public enum View { Activity, Underground, Storage }
     public enum Detail { Summary, Expert }
+    public enum SummaryCorner { TopRight, TopLeft, BottomRight, BottomLeft }
     public enum MarkerStyle { Atlas, Classic }
 }

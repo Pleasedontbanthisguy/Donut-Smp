@@ -6,6 +6,7 @@
 package meteordevelopment.meteorclient.systems.config;
 
 import meteordevelopment.meteorclient.MeteorClient;
+import meteordevelopment.meteorclient.gui.menu.ModuleCollections;
 import meteordevelopment.meteorclient.renderer.Fonts;
 import meteordevelopment.meteorclient.renderer.text.FontFace;
 import meteordevelopment.meteorclient.settings.*;
@@ -25,6 +26,7 @@ import static meteordevelopment.meteorclient.MeteorClient.mc;
 
 public class Config extends System<Config> {
     public final Settings settings = new Settings();
+    public final ModuleCollections moduleCollections = new ModuleCollections();
 
     private final SettingGroup sgVisual = settings.createGroup("Visual");
     private final SettingGroup sgModules = settings.createGroup("Modules");
@@ -96,34 +98,6 @@ public class Config extends System<Config> {
         .build()
     );
 
-    public final Setting<ButtonPosition> accountButtonAnchor = sgVisual.add(new EnumSetting.Builder<ButtonPosition>()
-        .name("accounts-button")
-        .description("Controls the position and visibility of the accounts button in the multiplayer screen.")
-        .defaultValue(ButtonPosition.TopRight)
-        .build()
-    );
-
-    public final Setting<Boolean> showAccountStatus = sgVisual.add(new BoolSetting.Builder()
-        .name("account-status")
-        .description("Shows information about the current account in the multiplayer screen.")
-        .defaultValue(true)
-        .build()
-    );
-
-    public final Setting<ButtonPosition> proxiesButtonAnchor = sgVisual.add(new EnumSetting.Builder<ButtonPosition>()
-        .name("proxies-button")
-        .description("Controls the position and visibility of the proxies button in the multiplayer screen.")
-        .defaultValue(ButtonPosition.TopRight)
-        .build()
-    );
-
-    public final Setting<Boolean> showProxiesStatus = sgVisual.add(new BoolSetting.Builder()
-        .name("proxy-status")
-        .description("Shows information about the current proxy in the multiplayer screen.")
-        .defaultValue(true)
-        .build()
-    );
-
     // Modules
 
     public final Setting<List<Module>> hiddenModules = sgModules.add(new ModuleListSetting.Builder()
@@ -134,7 +108,7 @@ public class Config extends System<Config> {
 
     public final Setting<Integer> moduleSearchCount = sgModules.add(new IntSetting.Builder()
         .name("module-search-count")
-        .description("Amount of modules and settings to be shown in the module search bar.")
+        .description("Maximum results in each section of the compact module search.")
         .defaultValue(8)
         .min(1).sliderMax(12)
         .build()
@@ -204,6 +178,7 @@ public class Config extends System<Config> {
         tag.putString("version", MeteorClient.VERSION.toString());
         tag.put("settings", settings.toTag());
         tag.put("dontShowAgainPrompts", listToTag(dontShowAgainPrompts));
+        if (!moduleCollections.names().isEmpty()) tag.put("moduleCollections", moduleCollections.toTag());
 
         return tag;
     }
@@ -212,6 +187,7 @@ public class Config extends System<Config> {
     public Config fromTag(CompoundTag tag) {
         if (tag.contains("settings")) settings.fromTag(tag.getCompoundOrEmpty("settings"));
         if (tag.contains("dontShowAgainPrompts")) dontShowAgainPrompts = listFromTag(tag, "dontShowAgainPrompts");
+        moduleCollections.fromTag(tag.getListOrEmpty("moduleCollections"));
 
         return this;
     }
@@ -228,11 +204,4 @@ public class Config extends System<Config> {
         return list;
     }
 
-    public enum ButtonPosition {
-        TopLeft,
-        TopRight,
-        BottomLeft,
-        BottomRight,
-        Hidden,
-    }
 }

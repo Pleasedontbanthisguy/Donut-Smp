@@ -3,6 +3,7 @@
   "id": "project-u-regression",
   "version": "1.0.0",
   "environment": "client",
+  "mixins": ["project-u-regression.mixins.json"],
   "entrypoints": {
     "client": ["meteordevelopment.meteorclient.gui.widgets.GuiRegressionEntrypoint"]
   },

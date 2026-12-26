@@ -5,8 +5,10 @@
 
 package meteordevelopment.meteorclient.mixin;
 
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.mojang.authlib.GameProfile;
 import meteordevelopment.meteorclient.systems.modules.Modules;
+import meteordevelopment.meteorclient.systems.modules.player.LocalAppearance;
 import meteordevelopment.meteorclient.systems.modules.player.NameProtect;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.PlayerInfo;
@@ -22,6 +24,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 public abstract class PlayerInfoMixin {
     @Shadow
     public abstract GameProfile getProfile();
+
+    @ModifyReturnValue(method = "getSkin", at = @At("RETURN"))
+    private PlayerSkin onLocalPreview(PlayerSkin original) {
+        LocalAppearance appearance = LocalAppearance.get();
+        return appearance == null ? original : appearance.previewSkin(getProfile().id(), original);
+    }
 
     @Inject(method = "getSkin", at = @At("HEAD"), cancellable = true)
     private void onGetTexture(CallbackInfoReturnable<PlayerSkin> cir) {

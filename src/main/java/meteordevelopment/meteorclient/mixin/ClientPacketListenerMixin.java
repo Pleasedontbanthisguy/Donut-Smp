@@ -27,6 +27,8 @@ import meteordevelopment.meteorclient.events.world.ChunkUnloadingEvent;
 import meteordevelopment.meteorclient.pathing.BaritoneUtils;
 import meteordevelopment.meteorclient.systems.config.Config;
 import meteordevelopment.meteorclient.systems.modules.Modules;
+import meteordevelopment.meteorclient.systems.modules.combat.Backtrack;
+import meteordevelopment.meteorclient.systems.modules.combat.HitSounds;
 import meteordevelopment.meteorclient.systems.modules.movement.Velocity;
 import meteordevelopment.meteorclient.systems.modules.player.NoRotate;
 import meteordevelopment.meteorclient.systems.modules.render.NoRender;
@@ -58,6 +60,7 @@ import meteordevelopment.meteorclient.events.packets.*;
 import meteordevelopment.meteorclient.systems.modules.misc.PlayerWatch;
 import meteordevelopment.meteorclient.systems.modules.render.ServerSignals;
 import meteordevelopment.meteorclient.systems.modules.render.StorageESP;
+import meteordevelopment.meteorclient.systems.modules.world.AutoTunneler;
 import meteordevelopment.meteorclient.systems.modules.world.StorageActivity;
 import meteordevelopment.meteorclient.systems.modules.world.ChunkInsights;
 import net.minecraft.network.protocol.Packet;
@@ -137,7 +140,9 @@ public abstract class ClientPacketListenerMixin extends ClientCommonPacketListen
 
     @Inject(method = "handleDamageEvent", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V", shift = At.Shift.AFTER))
     private void meteor$observeDamageEvent(ClientboundDamageEventPacket packet, CallbackInfo ci) {
-        if (level == null || level != minecraft.level || !Modules.get().isActive(ServerSignals.class)) return;
+        if (level == null || level != minecraft.level) return;
+        Modules modules = Modules.get();
+        if (!modules.isActive(ServerSignals.class) && !modules.isActive(HitSounds.class)) return;
         MeteorClient.EVENT_BUS.post(new ServerEntityDamageEvent(packet));
     }
 
@@ -156,14 +161,66 @@ public abstract class ClientPacketListenerMixin extends ClientCommonPacketListen
 
     @Inject(method = "handleBlockUpdate", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V", shift = At.Shift.AFTER))
     private void meteor$observeBlockUpdate(ClientboundBlockUpdatePacket packet, CallbackInfo ci) {
-        if (level == null || level != minecraft.level || !Modules.get().isActive(ServerSignals.class)) return;
+        if (level == null || level != minecraft.level) return;
+        var modules = Modules.get();
+        if (!modules.isActive(ServerSignals.class) && !modules.get(AutoTunneler.class).watchesServerBlocks()) return;
         MeteorClient.EVENT_BUS.post(new ServerBlockChangesEvent(packet));
     }
 
     @Inject(method = "handleChunkBlocksUpdate", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V", shift = At.Shift.AFTER))
     private void meteor$observeSectionBlocksUpdate(ClientboundSectionBlocksUpdatePacket packet, CallbackInfo ci) {
-        if (level == null || level != minecraft.level || !Modules.get().isActive(ServerSignals.class)) return;
+        if (level == null || level != minecraft.level) return;
+        var modules = Modules.get();
+        if (!modules.isActive(ServerSignals.class) && !modules.get(AutoTunneler.class).watchesServerBlocks()) return;
         MeteorClient.EVENT_BUS.post(new ServerBlockChangesEvent(packet));
+    }
+
+    @Inject(method = "handleBlockDestruction", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V", shift = At.Shift.AFTER))
+    private void meteor$observeBreakProgress(ClientboundBlockDestructionPacket packet, CallbackInfo ci) {
+        if (level == null || level != minecraft.level) return;
+        ServerSignals signals = Modules.get().get(ServerSignals.class);
+        if (signals != null && signals.wantsBreakReports()) MeteorClient.EVENT_BUS.post(new ServerBreakProgressEvent(packet));
+    }
+
+    // Handle packets on the client thread so replay cannot race the network thread or
+    // reorder a newer relative delta ahead of a deferred one.
+    @Inject(method = "handleMoveEntity", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V", shift = At.Shift.AFTER), cancellable = true)
+    private void meteor$backtrackMove(ClientboundMoveEntityPacket packet, CallbackInfo ci) {
+        if (level == null || level != minecraft.level) return;
+        Backtrack backtrack = Modules.get().get(Backtrack.class);
+        if (backtrack != null && backtrack.isActive() && backtrack.defer(packet.getEntity(level), packet, level, (ClientPacketListener) (Object) this)) ci.cancel();
+    }
+
+    @Inject(method = "handleEntityPositionSync", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V", shift = At.Shift.AFTER), cancellable = true)
+    private void meteor$backtrackPositionSync(ClientboundEntityPositionSyncPacket packet, CallbackInfo ci) {
+        if (level == null || level != minecraft.level) return;
+        Backtrack backtrack = Modules.get().get(Backtrack.class);
+        if (backtrack != null && backtrack.isActive() && backtrack.defer(level.getEntity(packet.id()), packet, level, (ClientPacketListener) (Object) this)) ci.cancel();
+    }
+
+    @Inject(method = "handleRotateMob", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V", shift = At.Shift.AFTER), cancellable = true)
+    private void meteor$backtrackHeadRotation(ClientboundRotateHeadPacket packet, CallbackInfo ci) {
+        if (level == null || level != minecraft.level) return;
+        Backtrack backtrack = Modules.get().get(Backtrack.class);
+        if (backtrack != null && backtrack.isActive() && backtrack.defer(packet.getEntity(level), packet, level, (ClientPacketListener) (Object) this)) ci.cancel();
+    }
+
+    @Inject(method = "handleTeleportEntity", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V", shift = At.Shift.AFTER))
+    private void meteor$backtrackTeleportBoundary(ClientboundTeleportEntityPacket packet, CallbackInfo ci) {
+        Backtrack backtrack = Modules.get().get(Backtrack.class);
+        if (backtrack != null && backtrack.isActive()) backtrack.boundary(packet.id(), level, (ClientPacketListener) (Object) this);
+    }
+
+    @Inject(method = "handleRemoveEntities", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V", shift = At.Shift.AFTER))
+    private void meteor$backtrackRemoveBoundary(ClientboundRemoveEntitiesPacket packet, CallbackInfo ci) {
+        Backtrack backtrack = Modules.get().get(Backtrack.class);
+        if (backtrack != null && backtrack.isActive()) for (int id : packet.entityIds()) backtrack.boundary(id, level, (ClientPacketListener) (Object) this);
+    }
+
+    @Inject(method = "handleAddEntity", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/network/PacketProcessor;)V", shift = At.Shift.AFTER))
+    private void meteor$backtrackAddBoundary(ClientboundAddEntityPacket packet, CallbackInfo ci) {
+        Backtrack backtrack = Modules.get().get(Backtrack.class);
+        if (backtrack != null && backtrack.isActive()) backtrack.boundary(packet.getId(), level, (ClientPacketListener) (Object) this);
     }
 
     @Inject(method = "handleAddEntity", at = @At("TAIL"))

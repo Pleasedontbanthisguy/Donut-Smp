@@ -47,9 +47,12 @@ import java.util.Set;
 public final class ClearedAreas extends Module {
     private final SettingGroup scan = settings.getDefaultGroup();
     private final SettingGroup display = settings.createGroup("Display");
+    private final Setting<ScanOrigin> origin = scan.add(new EnumSetting.Builder<ScanOrigin>()
+        .name("scan-origin").description("Center the scan on your player or camera; only loaded chunks can be scanned.")
+        .defaultValue(ScanOrigin.Player).onChanged(_ -> reset()).build());
     private final Setting<Integer> radius = scan.add(new IntSetting.Builder()
-        .name("chunk-radius").description("How many chunks in each direction to scan around you.")
-        .defaultValue(1).range(1, 4).sliderRange(1, 4).build());
+        .name("chunk-radius").description("Chunks to scan in each direction around the origin. Larger scans take longer; only received chunks are available.")
+        .defaultValue(1).range(1, 8).sliderRange(1, 8).build());
     private final Setting<Integer> height = scan.add(new IntSetting.Builder().name("scan-height")
         .description("Number of levels above the bottom of this dimension to search for floors and shaft starts.")
         .defaultValue(80).range(1, 384).sliderRange(16, 192).onChanged(_ -> reset()).build());
@@ -104,7 +107,7 @@ public final class ClearedAreas extends Module {
     @EventHandler
     private void onChunk(ChunkDataEvent event) {
         if (!mc.isSameThread() || level == null || level != mc.level || mc.player == null) return;
-        invalidateNeighbors(event.chunk().getPos(), mc.player.chunkPosition());
+        invalidateNeighbors(event.chunk().getPos(), scanCenter());
     }
 
     @EventHandler
@@ -115,7 +118,7 @@ public final class ClearedAreas extends Module {
         int y = event.pos.getY(), target = stoneY.get();
         if (y >= level.getMinY() + height.get() + ClearedAreaDetector.SHAFT_LENGTH - 1 && (y < target || y > target + 2)) return;
         ChunkPos pos = new ChunkPos(event.pos.getX() >> 4, event.pos.getZ() >> 4);
-        ChunkPos player = mc.player.chunkPosition();
+        ChunkPos player = scanCenter();
         int x = event.pos.getX() & 15, z = event.pos.getZ() & 15;
         // The target floor probes up to seven blocks into east/south neighbors.
         int minX = minNeighborOffset(x, y, target), maxX = x == 15 ? 1 : 0;
@@ -151,7 +154,7 @@ public final class ClearedAreas extends Module {
         if (level != mc.level) { reset(); level = mc.level; }
         if (level == null || mc.player == null) return;
 
-        ChunkPos player = mc.player.chunkPosition();
+        ChunkPos player = scanCenter();
         int range = radius.get();
         observed.keySet().removeIf(pos -> !inRange(pos, player, range + 1));
         scans.retain(pos -> inRange(pos, player, range));
@@ -176,6 +179,17 @@ public final class ClearedAreas extends Module {
         if (rebuild || shownStandalone != standalone.get() || shownShafts != shafts.get()
             || shownStonePatches != smallerStoneFloors.get()) updateClues();
     }
+
+    private ChunkPos scanCenter() {
+        return scanCenter(mc.player.blockPosition(), BlockPos.containing(mc.gameRenderer.mainCamera().position()), origin.get());
+    }
+
+    static ChunkPos scanCenter(BlockPos player, BlockPos camera, ScanOrigin origin) {
+        BlockPos center = origin == ScanOrigin.Camera ? camera : player;
+        return new ChunkPos(center.getX() >> 4, center.getZ() >> 4);
+    }
+
+    public enum ScanOrigin { Player, Camera }
 
     private final class Work implements ChunkScanQueue.Work {
         final ChunkPos pos;

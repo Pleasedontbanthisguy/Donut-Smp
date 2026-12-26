@@ -12,13 +12,13 @@ import meteordevelopment.meteorclient.gui.tabs.Tab;
 import meteordevelopment.meteorclient.gui.tabs.TabScreen;
 import meteordevelopment.meteorclient.gui.tabs.WindowTabScreen;
 import meteordevelopment.meteorclient.gui.widgets.containers.WHorizontalList;
-import meteordevelopment.meteorclient.gui.widgets.input.WDropdown;
 import meteordevelopment.meteorclient.gui.widgets.pressable.WButton;
 import meteordevelopment.meteorclient.utils.misc.NbtUtils;
 import net.minecraft.client.gui.screens.Screen;
 
 import java.util.Arrays;
 
+import static meteordevelopment.meteorclient.MeteorClient.NAME;
 import static meteordevelopment.meteorclient.MeteorClient.mc;
 
 public class GuiTab extends Tab {
@@ -47,25 +47,28 @@ public class GuiTab extends Tab {
         public void initWidgets() {
             WHorizontalList opts = add(theme.horizontalList()).expandX().widget();
 
-            opts.add(theme.label("Theme:"));
-            ThemeOption[] themes = Arrays.stream(GuiThemes.getNames()).map(ThemeOption::new).toArray(ThemeOption[]::new);
-            WDropdown<ThemeOption> themeW = opts.add(theme.dropdown(themes, new ThemeOption(GuiThemes.get().name))).widget();
-            themeW.action = () -> {
-                GuiThemes.select(themeW.get().name());
+            ThemeOption[] themes = Arrays.stream(GuiThemes.getNames()).map(name -> ThemeOption.of(name, NAME)).toArray(ThemeOption[]::new);
+            var currentTheme = ThemeOption.of(theme.name, NAME);
+            if (themes.length > 1) {
+                opts.add(theme.label("Theme:"));
+                var themeW = opts.add(theme.dropdown(themes, currentTheme)).widget();
+                themeW.action = () -> {
+                    GuiThemes.select(themeW.get().name());
+                    mc.gui.setScreen(null);
+                    tab.openScreen(GuiThemes.get());
+                };
+            } else opts.add(theme.label(currentTheme.toString())).expandCellX();
 
-                mc.gui.setScreen(null);
-                tab.openScreen(GuiThemes.get());
-            };
-
-            WButton resetLayout = opts.add(theme.button("Reset Layout")).expandX().widget();
+            var resetLayout = opts.add(theme.confirmedButton("Reset layout", "Confirm reset")).widget();
             resetLayout.action = theme::clearWindowConfigs;
+            resetLayout.tooltip = "Restore default panel positions the next time they open.";
 
-            WButton reset = opts.add(theme.button("Reset Colors")).right().widget();
+            WButton reset = opts.add(theme.button("Reset colors")).widget();
             reset.action = () -> {
-                theme.settings.reset();
-                mc.gui.setScreen(null);
-                tab.openScreen(GuiThemes.get());
+                theme.settings.resetColors();
+                reload();
             };
+            reset.tooltip = "Restore theme colors and keep your layout and other preferences.";
 
             WButton copyButton = opts.add(theme.button(GuiRenderer.COPY)).widget();
             copyButton.action = this::toClipboard;
@@ -85,14 +88,20 @@ public class GuiTab extends Tab {
 
         @Override
         public boolean fromClipboard() {
-            return NbtUtils.fromClipboard(theme);
+            if (!NbtUtils.fromClipboard(theme)) return false;
+            reload();
+            return true;
         }
     }
 
-    private record ThemeOption(String name) {
+    private record ThemeOption(String name, String label) {
+        static ThemeOption of(String name, String clientName) {
+            return new ThemeOption(name, name.equals("Meteor") ? clientName : name);
+        }
+
         @Override
         public String toString() {
-            return name.equals("Meteor") ? "Project U" : name;
+            return label;
         }
     }
 }

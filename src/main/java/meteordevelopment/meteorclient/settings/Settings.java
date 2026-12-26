@@ -67,6 +67,15 @@ public class Settings implements ISerializable<Settings>, Iterable<SettingGroup>
         invalidate();
     }
 
+    public void resetColors() {
+        for (SettingGroup group : groups) {
+            for (Setting<?> setting : group) {
+                if (setting instanceof ColorSetting || setting instanceof ColorListSetting) setting.reset();
+            }
+        }
+        invalidate();
+    }
+
     public void invalidate() {
         invalidate = true;
     }
@@ -129,6 +138,13 @@ public class Settings implements ISerializable<Settings>, Iterable<SettingGroup>
     public void tick(WContainer settings, GuiTheme theme) {
         if (settings == null) return;
 
+        tick(() -> {
+            settings.clear();
+            settings.add(theme.settings(this)).expandX();
+        });
+    }
+
+    public void tick(Runnable rebuild) {
         for (SettingGroup group : groups) {
             for (Setting<?> setting : group) {
                 boolean visible = setting.isVisible();
@@ -142,9 +158,8 @@ public class Settings implements ISerializable<Settings>, Iterable<SettingGroup>
         }
 
         if (invalidate) {
-            settings.clear();
-            settings.add(theme.settings(this)).expandX();
             invalidate = false;
+            rebuild.run();
         }
     }
 

@@ -19,6 +19,7 @@ import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.systems.modules.player.NameProtect;
+import meteordevelopment.meteorclient.systems.modules.player.LocalAppearance;
 import meteordevelopment.meteorclient.utils.Utils;
 import meteordevelopment.meteorclient.utils.entity.EntityUtils;
 import meteordevelopment.meteorclient.utils.misc.Names;
@@ -30,6 +31,7 @@ import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.core.Holder;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.tags.EnchantmentTags;
 import net.minecraft.world.entity.*;
@@ -81,7 +83,7 @@ public class Nametags extends Module {
     private final Setting<Boolean> ignoreSelf = sgGeneral.add(new BoolSetting.Builder()
         .name("ignore-self")
         .description("Ignore yourself when in third person or freecam.")
-        .defaultValue(true)
+        .defaultValue(false)
         .build()
     );
 
@@ -332,9 +334,12 @@ public class Nametags extends Module {
             if (!entities.get().contains(type)) continue;
 
             if (type == EntityTypes.PLAYER) {
-                if ((ignoreSelf.get() || (freecamNotActive && notThirdPerson)) && entity == mc.player) continue;
-                if (ignoreBots.get() && EntityUtils.getGameMode((Player) entity) == null) continue;
-                if (ignoreFriends.get() && Friends.get().isFriend((Player) entity)) continue;
+                if (entity == mc.player) {
+                    if (!NametagText.showSelf(ignoreSelf.get(), notThirdPerson, !freecamNotActive)) continue;
+                } else {
+                    if (ignoreBots.get() && EntityUtils.getGameMode((Player) entity) == null) continue;
+                    if (ignoreFriends.get() && Friends.get().isFriend((Player) entity)) continue;
+                }
             }
 
             entityList.add(entity);
@@ -407,7 +412,7 @@ public class Nametags extends Module {
                 case 2 -> "^ ";
                 default -> "v ";
             };
-            label += count == 1 ? NametagText.shorten(edgePlayers[slot].getName().getString(), maxNameLength.get()) : count + " players";
+            label += count == 1 ? NametagText.shorten(playerName(edgePlayers[slot], false), maxNameLength.get()) : count + " players";
 
             text.beginBig(event.graphics);
             double labelWidth = text.getWidth(label, shadow);
@@ -469,7 +474,7 @@ public class Nametags extends Module {
         String gmText = null;
         if (displayGameMode.get()) {
             GameType gm = EntityUtils.getGameMode(player);
-            gmText = gm == null ? "[BOT] " : switch (gm) {
+            gmText = gm == null ? (player == mc.player ? null : "[BOT] ") : switch (gm) {
                 case SPECTATOR -> "[Sp] ";
                 case SURVIVAL -> "[S] ";
                 case CREATIVE -> "[C] ";
@@ -479,8 +484,7 @@ public class Nametags extends Module {
 
         String name;
         Color nameColor = PlayerUtils.getPlayerColor(player, this.nameColor.get());
-        if (player == mc.player) name = Modules.get().get(NameProtect.class).getName(player.getName().getString());
-        else name = (displayPrefix.get() ? player.getDisplayName() : player.getName()).getString();
+        name = playerName(player, displayPrefix.get());
         name = NametagText.shorten(name, maxNameLength.get());
 
         String healthText = null;
@@ -643,6 +647,18 @@ public class Nametags extends Module {
         } else if (displayEnchants.get()) displayEnchants.set(false);
 
         NametagUtils.end(event.graphics);
+    }
+
+    private String playerName(Player player, boolean useDisplayName) {
+        if (player != mc.player) return (useDisplayName ? player.getDisplayName() : player.getName()).getString();
+        String name = player.getName().getString();
+        LocalAppearance appearance = LocalAppearance.get();
+        if (appearance != null) {
+            var profile = player.getGameProfile();
+            name = appearance.previewName(profile.id(), profile.name(), Component.literal(name)).getString();
+        }
+        NameProtect protect = Modules.get().get(NameProtect.class);
+        return protect == null ? name : protect.getName(name);
     }
 
     private void renderNametagItem(GuiGraphicsExtractor graphics, ItemStack stack, boolean shadow) {

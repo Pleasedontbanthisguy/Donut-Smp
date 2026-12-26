@@ -6,6 +6,7 @@
 package meteordevelopment.meteorclient.systems.modules.render;
 
 import meteordevelopment.meteorclient.MeteorClient;
+import meteordevelopment.meteorclient.events.game.GameLeftEvent;
 import meteordevelopment.meteorclient.events.meteor.MouseScrollEvent;
 import meteordevelopment.meteorclient.events.render.GetFovEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
@@ -17,6 +18,7 @@ import meteordevelopment.meteorclient.settings.SettingGroup;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.orbit.EventHandler;
+import meteordevelopment.orbit.EventPriority;
 import net.minecraft.util.Mth;
 
 public class Zoom extends Module {
@@ -96,6 +98,20 @@ public class Zoom extends Module {
         mc.options.sensitivity().set(preMouseSensitivity);
     }
 
+    private void finishZoom() {
+        if (!enabled) return;
+        MeteorClient.EVENT_BUS.unsubscribe(this);
+        enabled = false;
+        time = 0;
+        onStop();
+    }
+
+    @EventHandler(priority = EventPriority.HIGH)
+    private void onGameLeft(GameLeftEvent event) {
+        // A disconnect may stop world rendering before the fade-out finishes.
+        finishZoom();
+    }
+
     @EventHandler
     private void onTick(TickEvent.Post event) {
         mc.options.smoothCamera = cinematic.get();
@@ -104,12 +120,7 @@ public class Zoom extends Module {
             mc.options.sensitivity().set(preMouseSensitivity / Math.max(getScaling() * 0.5, 1));
         }
 
-        if (time == 0) {
-            MeteorClient.EVENT_BUS.unsubscribe(this);
-            enabled = false;
-
-            onStop();
-        }
+        if (time == 0) finishZoom();
     }
 
     @EventHandler

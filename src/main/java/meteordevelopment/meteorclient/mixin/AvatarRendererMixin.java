@@ -10,6 +10,7 @@ import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.mojang.blaze3d.vertex.PoseStack;
 import meteordevelopment.meteorclient.mixininterface.IVec3;
 import meteordevelopment.meteorclient.systems.modules.Modules;
+import meteordevelopment.meteorclient.systems.modules.player.LocalAppearance;
 import meteordevelopment.meteorclient.systems.modules.render.Chams;
 import meteordevelopment.meteorclient.utils.player.Rotations;
 import net.minecraft.client.model.geom.ModelPart;
@@ -86,6 +87,17 @@ public abstract class AvatarRendererMixin
         }
 
         return true;
+    }
+
+    @Inject(method = "extractRenderState(Lnet/minecraft/world/entity/Avatar;Lnet/minecraft/client/renderer/entity/state/AvatarRenderState;F)V", at = @At("RETURN"))
+    private void onLocalNameTag(Avatar entity, AvatarRenderState state, float partialTicks, CallbackInfo ci) {
+        if (entity != mc.player || state.nameTag == null) return;
+
+        LocalAppearance appearance = LocalAppearance.get();
+        if (appearance != null) {
+            var profile = mc.player.getGameProfile();
+            state.nameTag = appearance.previewName(profile.id(), profile.name(), state.nameTag);
+        }
     }
 
     // Rotations

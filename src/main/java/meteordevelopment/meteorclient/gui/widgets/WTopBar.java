@@ -22,6 +22,19 @@ public abstract class WTopBar extends WHorizontalList {
 
     protected abstract Color getNameColor();
 
+    protected Color getCurrentTabColor() {
+        return null;
+    }
+
+    protected void renderCurrentTab(GuiRenderer renderer, double x, double y, double width, double height, double pad) {
+        Color indicator = getCurrentTabColor();
+        double inset = Math.min(pad, width / 4);
+        double rule = Math.min(height, Math.max(1, theme.scale(1.5)));
+        if (indicator != null && width > 0 && rule > 0) {
+            renderer.quad(x + inset, y + height - rule, width - 2 * inset, rule, indicator);
+        }
+    }
+
     public WTopBar() {
         spacing = 0;
     }
@@ -64,9 +77,11 @@ public abstract class WTopBar extends WHorizontalList {
         @Override
         protected void onRender(GuiRenderer renderer, double mouseX, double mouseY, double delta) {
             double pad = pad();
-            Color color = getButtonColor(pressed || (mc.gui.screen() instanceof TabScreen tabScreen && tabScreen.tab == tab), mouseOver);
+            boolean current = mc.gui.screen() instanceof TabScreen tabScreen && tabScreen.tab == tab;
+            Color color = getButtonColor(pressed || current, mouseOver);
 
             renderer.quad(x, y, width, height, color);
+            if (current) renderCurrentTab(renderer, x, y, width, height, pad);
             renderer.text(tab.name, x + pad, y + pad, getNameColor(), false);
         }
     }

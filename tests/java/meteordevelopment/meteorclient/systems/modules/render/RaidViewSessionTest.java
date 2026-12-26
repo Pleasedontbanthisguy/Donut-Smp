@@ -39,6 +39,30 @@ public final class RaidViewSessionTest {
         var noChange = new RaidViewSession();
         noChange.set(unchanged::get, value -> { throw new AssertionError("unchanged value written"); }, true);
         noChange.restore();
+
+        var floorScanner = new AtomicReference<>(false);
+        var origin = new AtomicReference<>("player");
+        var raid = new RaidViewSession();
+        raid.set(origin::get, origin::set, "camera");
+        raid.set(floorScanner::get, floorScanner::set, true);
+        check(floorScanner.get() && origin.get().equals("camera"), "raid enables floor scanning at the camera");
+        raid.restore();
+        check(!floorScanner.get() && origin.get().equals("player"), "raid restores scanner and origin");
+
+        floorScanner.set(true);
+        var existingScanner = new RaidViewSession();
+        existingScanner.set(origin::get, origin::set, "camera");
+        existingScanner.set(floorScanner::get, floorScanner::set, true);
+        origin.set("player");
+        existingScanner.restore();
+        check(floorScanner.get() && origin.get().equals("player"), "existing scanner and user origin changes are preserved");
+
+        var cameraPriority = new AtomicReference<>(false);
+        var prioritySession = new RaidViewSession();
+        prioritySession.set(cameraPriority::get, cameraPriority::set, true);
+        check(cameraPriority.get(), "raid can temporarily prioritize camera scans");
+        prioritySession.restore();
+        check(!cameraPriority.get(), "camera scan priority is restored when raid ends");
     }
 
     private static void check(boolean condition, String message) { if (!condition) throw new AssertionError(message); }

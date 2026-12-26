@@ -10,7 +10,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 
-/** A bounded history for one activation and one world. Positions come from the integrated server. */
+/** A bounded history for one activation; callers guard its server and dimension context. */
 final class AutoRtpJournal {
     record Trip(int number, BlockPos origin, BlockPos destination) {
         Trip {
@@ -28,6 +28,7 @@ final class AutoRtpJournal {
 
     private final int capacity;
     private final ArrayDeque<Trip> trips = new ArrayDeque<>();
+    private Object generation = new Object();
 
     AutoRtpJournal(int capacity) {
         if (capacity < 1) throw new IllegalArgumentException("capacity must be positive");
@@ -53,7 +54,22 @@ final class AutoRtpJournal {
         return trips.contains(trip);
     }
 
+    Object generation() {
+        return generation;
+    }
+
+    boolean contains(Trip trip, Object expectedGeneration) {
+        return expectedGeneration == generation && trips.contains(trip);
+    }
+
+    static boolean sameRemoteWorld(Object expectedConnection, Object currentConnection,
+                                   Object expectedDimension, Object currentDimension) {
+        return expectedConnection != null && expectedConnection == currentConnection
+            && expectedDimension != null && expectedDimension.equals(currentDimension);
+    }
+
     void clear() {
         trips.clear();
+        generation = new Object();
     }
 }

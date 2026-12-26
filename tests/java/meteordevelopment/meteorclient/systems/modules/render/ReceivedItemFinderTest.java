@@ -9,6 +9,7 @@ import net.minecraft.core.BlockPos;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.UUID;
 
 public final class ReceivedItemFinderTest {
     private static final ReceivedItemFinder.Source SHELF = ReceivedItemFinder.Source.Shelf;
@@ -24,6 +25,8 @@ public final class ReceivedItemFinderTest {
         snapshotsAreIndependent();
         textAndAgeAreBounded();
         randomizedNearestMatchesReference();
+        nearestSourcesAreSelectedBeforeScanning();
+        randomizedSourcesMatchReference();
     }
 
     private static void queryMatchesNamesAndIds() {
@@ -139,6 +142,78 @@ public final class ReceivedItemFinderTest {
                 check(found.get(i).pos().equals(positions.get(i)), "nearest selection matches reference");
             }
         }
+    }
+
+    private static void nearestSourcesAreSelectedBeforeScanning() {
+        var collector = collector("diamond", ReceivedItemFinder.SourceFilter.Shelves, 8, 1024);
+        ReceivedItemFinder.SourceSelector<String> sources = collector.selectSources();
+        for (int i = 0; i < ReceivedItemFinder.MAX_SOURCES; i++) {
+            sources.offer(SHELF, new BlockPos(100 + i, 0, 0), null, "far");
+        }
+        var mutable = new BlockPos.MutableBlockPos(1, 0, 0);
+        sources.offer(SHELF, mutable, null, "near");
+        mutable.set(999, 0, 0);
+        sources.offer(CAMPFIRE, BlockPos.ZERO, null, "filtered");
+        sources.offer(SHELF, new BlockPos(2000, 0, 0), null, "outside");
+        var selected = sources.nearestFirst();
+        check(sources.partial(), "source limit reports a partial sample");
+        check(selected.size() == ReceivedItemFinder.MAX_SOURCES, "retains at most the source budget");
+        check(selected.getFirst().value().equals("near") && selected.getFirst().pos().equals(new BlockPos(1, 0, 0)),
+            "nearby source displaces a farther one and retains its position");
+        for (var source : selected) {
+            if (!collector.beginSource(source.source(), source.pos())) continue;
+            if (source.value().equals("near")) collector.offer(source.source(), source.pos(), "minecraft:diamond", "Diamond", 1);
+        }
+        if (sources.partial()) collector.markPartial();
+        var result = collector.finish(1);
+        check(result.partial() && result.entries().size() == 1 && result.entries().getFirst().pos().equals(new BlockPos(1, 0, 0)),
+            "nearby match is found and partial status reaches the snapshot");
+
+        var filteredCollector = collector("", ReceivedItemFinder.SourceFilter.Shelves, 1, 5);
+        ReceivedItemFinder.SourceSelector<String> filtered = filteredCollector.selectSources();
+        for (int i = 0; i < 600; i++) {
+            filtered.offer(CAMPFIRE, BlockPos.ZERO, null, "wrong type");
+            filtered.offer(SHELF, new BlockPos(6, 0, 0), null, "too far");
+        }
+        check(filtered.nearestFirst().isEmpty() && !filtered.partial(), "filtered sources do not consume the budget");
+
+        var entityCollector = collector("", ReceivedItemFinder.SourceFilter.ShulkerItems, 2, 10);
+        ReceivedItemFinder.SourceSelector<String> entities = entityCollector.selectSources();
+        entities.offer(SHULKER, BlockPos.ZERO, new UUID(0, 2), "second");
+        entities.offer(SHULKER, BlockPos.ZERO, new UUID(0, 1), "first");
+        check(entities.nearestFirst().getFirst().value().equals("first"), "entities at one position have stable UUID ties");
+        check(entities.nearestFirst().size() == 2, "distinct entities sharing a block are retained");
+    }
+
+    private static void randomizedSourcesMatchReference() {
+        Random random = new Random(2487);
+        for (int round = 0; round < 20; round++) {
+            var collector = collector("", ReceivedItemFinder.SourceFilter.All, 1, 1024);
+            ReceivedItemFinder.SourceSelector<BlockPos> selector = collector.selectSources();
+            List<BlockPos> positions = new ArrayList<>();
+            for (int i = 0; i < 700; i++) {
+                BlockPos pos = new BlockPos(i - 350, random.nextInt(21) - 10, random.nextInt(201) - 100);
+                positions.add(pos);
+                selector.offer(SHELF, pos, null, pos);
+            }
+            positions.sort((a, b) -> {
+                int order = Double.compare(distance3d(a), distance3d(b));
+                if (order == 0) order = Integer.compare(a.getX(), b.getX());
+                if (order == 0) order = Integer.compare(a.getY(), b.getY());
+                if (order == 0) order = Integer.compare(a.getZ(), b.getZ());
+                return order;
+            });
+            var selected = selector.nearestFirst();
+            check(selector.partial() && selected.size() == ReceivedItemFinder.MAX_SOURCES, "random source selection is bounded");
+            for (int i = 0; i < selected.size(); i++) {
+                check(selected.get(i).pos().equals(positions.get(i)), "source selection matches full nearest-first reference");
+            }
+        }
+    }
+
+    private static double distance3d(BlockPos pos) {
+        double x = pos.getX() + 0.5, y = pos.getY() + 0.5, z = pos.getZ() + 0.5;
+        return x * x + y * y + z * z;
     }
 
     private static double distance(BlockPos pos) {

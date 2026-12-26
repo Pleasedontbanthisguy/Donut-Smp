@@ -86,7 +86,16 @@ public final class WaypointWalker extends Module {
     }
 
     public void choose(BlockPos destination) {
-        if (!available() || mc.level == null || mc.player == null) return;
+        choose(destination, autoFollow.get());
+    }
+
+    /** Plan and follow immediately without changing the saved Auto Follow setting. */
+    public boolean goTo(BlockPos destination) {
+        return choose(destination, true);
+    }
+
+    private boolean choose(BlockPos destination, boolean follow) {
+        if (!available() || mc.level == null || mc.player == null || !mc.player.isAlive() || destination == null) return false;
         respawnRequest = null;
         reset();
         enable();
@@ -94,8 +103,9 @@ public final class WaypointWalker extends Module {
         routePlayer = mc.player;
         goal = step(destination);
         status = "Planning";
-        following = autoFollow.get();
+        following = follow;
         lastHealth = health();
+        return true;
     }
 
     @Override

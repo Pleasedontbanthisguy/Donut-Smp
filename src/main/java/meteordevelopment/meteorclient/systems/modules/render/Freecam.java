@@ -25,6 +25,8 @@ import meteordevelopment.meteorclient.settings.SettingGroup;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
+import meteordevelopment.meteorclient.systems.modules.player.AutoClicker;
+import meteordevelopment.meteorclient.systems.modules.world.AutoTunneler;
 import meteordevelopment.meteorclient.systems.modules.movement.GUIMove;
 import meteordevelopment.meteorclient.utils.Utils;
 import meteordevelopment.meteorclient.utils.misc.input.Input;
@@ -137,6 +139,13 @@ public class Freecam extends Module {
     private final Setting<Boolean> bodyMarker = sgVisuals.add(new BoolSetting.Builder()
         .name("body-marker")
         .description("Shows your player's position and distance, including when it is offscreen.")
+        .defaultValue(true)
+        .build()
+    );
+
+    private final Setting<Boolean> clearBlockOverlay = sgVisuals.add(new BoolSetting.Builder()
+        .name("clear-block-overlay")
+        .description("Hide the block overlay while freecam is inside a block.")
         .defaultValue(true)
         .build()
     );
@@ -325,7 +334,8 @@ public class Freecam extends Module {
         double velY = 0;
         double velZ = 0;
 
-        if (rotate.get()) {
+        if (rotate.get() && !Modules.get().get(AutoClicker.class).miningFromBody()
+            && !Modules.get().get(AutoTunneler.class).controlsRaidBody()) {
             BlockPos crossHairPos;
             Vec3 crossHairPosition;
 
@@ -549,6 +559,10 @@ public class Freecam extends Module {
 
     public boolean renderHands() {
         return !isActive() || renderHands.get();
+    }
+
+    public boolean hideBlockOverlay() {
+        return isActive() && clearBlockOverlay.get();
     }
 
     public boolean staySneaking() {

@@ -16,6 +16,7 @@ import meteordevelopment.meteorclient.gui.widgets.containers.WTable;
 import meteordevelopment.meteorclient.gui.widgets.pressable.WButton;
 import meteordevelopment.meteorclient.gui.widgets.pressable.WCheckbox;
 import meteordevelopment.meteorclient.gui.widgets.pressable.WConfirmedMinus;
+import meteordevelopment.meteorclient.pathing.NopPathManager;
 import meteordevelopment.meteorclient.pathing.PathManagers;
 import meteordevelopment.meteorclient.renderer.Renderer2D;
 import meteordevelopment.meteorclient.renderer.text.TextRenderer;
@@ -321,11 +322,30 @@ public class WaypointsModule extends Module {
             // Goto
             if (validDim) {
                 WButton gotoB = table.add(theme.button("Goto")).widget();
+                gotoB.tooltip = !(PathManagers.get() instanceof NopPathManager)
+                    ? "Walk to this waypoint using the installed pathing provider."
+                    : !walker.available()
+                        ? "Multiplayer Goto requires a compatible pathing provider."
+                        : waypoint.dimension.get() != PlayerUtils.getDimension()
+                            ? "The built-in walker needs a waypoint in the current dimension."
+                            : "Plan and follow a route using the built-in walker.";
                 gotoB.action = () -> {
-                    if (PathManagers.get().isPathing())
-                        PathManagers.get().stop();
-
-                    PathManagers.get().moveTo(waypoint.getPos());
+                    if (mc.level != menuLevel || mc.player == null || !mc.player.isAlive() || !Waypoints.checkDimension(waypoint)) return;
+                    var pathManager = PathManagers.get();
+                    if (!(pathManager instanceof NopPathManager)) {
+                        if (walker.isActive()) walker.disable();
+                        if (pathManager.isPathing()) pathManager.stop();
+                        pathManager.moveTo(waypoint.getPos());
+                        mc.gui.setScreen(null);
+                    } else if (!walker.available()) {
+                        mc.gui.setScreen(null);
+                        info("Goto requires a pathing provider outside private single-player.");
+                    } else if (waypoint.dimension.get() != PlayerUtils.getDimension()) {
+                        mc.gui.setScreen(null);
+                        info("The built-in walker needs a waypoint in the current dimension.");
+                    } else if (walker.goTo(waypoint.getPos())) {
+                        mc.gui.setScreen(null);
+                    }
                 };
             }
 

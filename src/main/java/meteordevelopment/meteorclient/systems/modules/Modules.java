@@ -7,8 +7,6 @@ package meteordevelopment.meteorclient.systems.modules;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.datafixers.util.Pair;
-import it.unimi.dsi.fastutil.objects.Object2IntMap;
-import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Reference2ReferenceOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import meteordevelopment.meteorclient.MeteorClient;
@@ -39,7 +37,6 @@ import meteordevelopment.meteorclient.systems.modules.world.*;
 import meteordevelopment.meteorclient.systems.modules.world.Timer;
 import meteordevelopment.meteorclient.utils.Utils;
 import meteordevelopment.meteorclient.utils.misc.Keybind;
-import meteordevelopment.meteorclient.utils.misc.ValueComparableMap;
 import meteordevelopment.meteorclient.utils.misc.input.Input;
 import meteordevelopment.meteorclient.utils.misc.input.KeyAction;
 import meteordevelopment.orbit.EventHandler;
@@ -62,6 +59,7 @@ public class Modules extends System<Modules> {
     private final Map<Category, List<Module>> groups = new Reference2ReferenceOpenHashMap<>();
 
     private final Set<Module> active = new ReferenceOpenHashSet<>();
+    private final Map<Module, HeldBinding> heldBindings = new Reference2ReferenceOpenHashMap<>();
     private @Nullable Module moduleToBind;
     private boolean awaitingKeyRelease = false;
     private boolean deactivating = false;
@@ -159,15 +157,17 @@ public class Modules extends System<Modules> {
     }
 
     public List<Pair<Module, String>> searchTitles(String text) {
-        Object2IntMap<Pair<Module, String>> modules = new Object2IntOpenHashMap<>();
+        ModuleSearch search = new ModuleSearch(text);
+        List<SearchMatch> matches = new ArrayList<>();
+        boolean searchAliases = Config.get().moduleAliases.get();
 
         for (Module module : this.moduleInstances.values()) {
             String title = module.title;
-            int score = Utils.searchLevenshteinDefault(title, text, false);
+            int score = search.score(title);
 
-            if (Config.get().moduleAliases.get()) {
+            if (searchAliases) {
                 for (String alias : module.aliases) {
-                    int aliasScore = Utils.searchLevenshteinDefault(alias, text, false);
+                    int aliasScore = search.score(alias);
                     if (aliasScore < score) {
                         title = module.title + " (" + alias + ")";
                         score = aliasScore;
@@ -175,30 +175,64 @@ public class Modules extends System<Modules> {
                 }
             }
 
-            modules.put(Pair.of(module, title), score);
+            if (score != ModuleSearch.NO_MATCH) matches.add(new SearchMatch(module, title, score));
         }
 
-        List<Pair<Module, String>> l = new ArrayList<>(modules.keySet());
-        l.sort(Comparator.comparingInt(modules::getInt));
+        return sortedResults(matches);
+    }
 
-        return l;
+    public List<Pair<Module, String>> searchSettings(String text) {
+        List<Pair<Module, String>> results = new ArrayList<>();
+        for (var match : searchSettingResults(text)) results.add(Pair.of(match.module(), match.title()));
+        return results;
+    }
+
+    public List<SettingResult> searchSettingResults(String text) {
+        ModuleSearch search = new ModuleSearch(text);
+        List<SettingResult> matches = new ArrayList<>();
+
+        for (Module module : this.moduleInstances.values()) {
+            int lowest = ModuleSearch.NO_MATCH;
+            Setting<?> matchedSetting = null;
+            for (SettingGroup sg : module.settings) {
+                for (Setting<?> setting : sg) {
+                    int score = search.score(setting.title);
+                    if (score < lowest && setting.isVisible()) {
+                        lowest = score;
+                        matchedSetting = setting;
+                    }
+                }
+            }
+            if (matchedSetting != null) matches.add(new SettingResult(module, matchedSetting, lowest));
+        }
+
+        matches.sort(Comparator.comparingInt(SettingResult::score)
+            .thenComparing(match -> match.module().title, String.CASE_INSENSITIVE_ORDER)
+            .thenComparing(match -> match.module().name));
+        return matches;
     }
 
     public Set<Module> searchSettingTitles(String text) {
-        Map<Module, Integer> modules = new ValueComparableMap<>(Comparator.naturalOrder());
+        Set<Module> modules = new LinkedHashSet<>();
+        for (var match : searchSettingResults(text)) modules.add(match.module());
+        return modules;
+    }
 
-        for (Module module : this.moduleInstances.values()) {
-            int lowest = Integer.MAX_VALUE;
-            for (SettingGroup sg : module.settings) {
-                for (Setting<?> setting : sg) {
-                    int score = Utils.searchLevenshteinDefault(setting.title, text, false);
-                    if (score < lowest) lowest = score;
-                }
-            }
-            modules.put(module, modules.getOrDefault(module, 0) + lowest);
+    private static List<Pair<Module, String>> sortedResults(List<SearchMatch> matches) {
+        matches.sort(Comparator.comparingInt(SearchMatch::score)
+            .thenComparing(match -> match.module().title, String.CASE_INSENSITIVE_ORDER)
+            .thenComparing(match -> match.module().name));
+        List<Pair<Module, String>> results = new ArrayList<>(matches.size());
+        for (SearchMatch match : matches) results.add(Pair.of(match.module(), match.title()));
+        return results;
+    }
+
+    private record SearchMatch(Module module, String title, int score) {}
+
+    public record SettingResult(Module module, Setting<?> setting, int score) {
+        public String title() {
+            return module.title + " · " + setting.title;
         }
-
-        return modules.keySet();
     }
 
     void addActive(Module module) {
@@ -210,6 +244,9 @@ public class Modules extends System<Modules> {
     }
 
     void removeActive(Module module) {
+        synchronized (heldBindings) {
+            heldBindings.remove(module);
+        }
         synchronized (active) {
             if (active.remove(module)) {
                 MeteorClient.EVENT_BUS.post(ActiveModulesChangedEvent.get());
@@ -282,6 +319,7 @@ public class Modules extends System<Modules> {
     }
 
     private void onAction(boolean isKey, int value, int modifiers, boolean isPress) {
+        if (!isPress) releaseHeldBindings(isKey, value);
         if (mc.gui.screen() != null || Input.isKeyPressed(InputConstants.KEY_F3)) return;
 
         // A bind with modifiers takes precedence over one without, so pressing Ctrl + G does not
@@ -301,9 +339,38 @@ public class Modules extends System<Modules> {
             if (module.keybind.matches(isKey, value, modifiers) && (isPress || (module.toggleOnBindRelease && module.isActive()))) {
                 module.toggle();
                 module.sendToggledMsg();
+                if (isPress && module.toggleOnBindRelease && module.isActive()) {
+                    synchronized (heldBindings) {
+                        heldBindings.put(module, new HeldBinding(isKey, value));
+                    }
+                }
             }
         }
     }
+
+    private void releaseHeldBindings(boolean isKey, int value) {
+        List<Module> released = null;
+        synchronized (heldBindings) {
+            if (heldBindings.isEmpty()) return;
+            var entries = heldBindings.entrySet().iterator();
+            while (entries.hasNext()) {
+                var entry = entries.next();
+                if (entry.getValue().isKey() != isKey || entry.getValue().value() != value) continue;
+                if (released == null) released = new ArrayList<>();
+                released.add(entry.getKey());
+                entries.remove();
+            }
+        }
+        if (released == null) return;
+        // Module callbacks can toggle other modules, so invoke them outside the map iteration and lock.
+        for (Module module : released) {
+            if (!module.toggleOnBindRelease || !module.isActive()) continue;
+            module.disable();
+            module.sendToggledMsg();
+        }
+    }
+
+    private record HeldBinding(boolean isKey, int value) {}
 
     // End of binding
 
@@ -317,6 +384,9 @@ public class Modules extends System<Modules> {
                 module.sendToggledMsg();
             }
         }
+        synchronized (heldBindings) {
+            heldBindings.clear();
+        }
     }
 
     @EventHandler
@@ -324,7 +394,7 @@ public class Modules extends System<Modules> {
         synchronized (active) {
             for (Module module : getAll()) {
                 if (module.isActive() && !module.runInMainMenu) {
-                    MeteorClient.EVENT_BUS.subscribe(module);
+                    if (module.autoSubscribe) MeteorClient.EVENT_BUS.subscribe(module);
                     module.onActivate();
                 }
             }
@@ -333,11 +403,14 @@ public class Modules extends System<Modules> {
 
     @EventHandler(priority = EventPriority.LOW)
     private void onGameLeft(GameLeftEvent event) {
+        synchronized (heldBindings) {
+            heldBindings.clear();
+        }
         synchronized (active) {
             deactivating = true;
             for (Module module : getAll()) {
                 if (module.isActive() && !module.runInMainMenu) {
-                    MeteorClient.EVENT_BUS.unsubscribe(module);
+                    if (module.autoSubscribe) MeteorClient.EVENT_BUS.unsubscribe(module);
                     module.onDeactivate();
                 }
             }
@@ -423,10 +496,12 @@ public class Modules extends System<Modules> {
         add(new AutoCity());
         add(new AutoEXP());
         add(new AutoLog());
+        add(new AutoPearl());
         add(new AutoTotem());
         add(new AutoTrap());
         add(new AutoWeapon());
         add(new AutoWeb());
+        add(new Backtrack());
         add(new BedAura());
         add(new BowAimbot());
         add(new BowSpam());
@@ -434,6 +509,7 @@ public class Modules extends System<Modules> {
         add(new Criticals());
         add(new CrystalAura());
         add(new Hitboxes());
+        add(new HitSounds());
         add(new HoleFiller());
         add(new KillAura());
         add(new Offhand());
@@ -457,6 +533,7 @@ public class Modules extends System<Modules> {
         add(new AutoReplenish());
         add(new AutoRespawn());
         add(new AutoRtp());
+        add(new AutoAuction());
         add(new AutoTool());
         add(new BreakDelay());
         add(new ChestSwap());
@@ -466,6 +543,7 @@ public class Modules extends System<Modules> {
         add(new GhostHand());
         add(new InstantRebreak());
         add(new LiquidInteract());
+        add(new LocalAppearance());
         add(new MiddleClickExtra());
         add(new Multitask());
         add(new NameProtect());
@@ -576,6 +654,7 @@ public class Modules extends System<Modules> {
         add(new AutoShearer());
         add(new AutoSign());
         add(new AutoSmelter());
+        add(new AutoTunneler());
         add(new BuildHeight());
         add(new Collisions());
         add(new ChunkInsights());
@@ -615,6 +694,8 @@ public class Modules extends System<Modules> {
         add(new PacketLogger());
         add(new ServerSpoof());
         add(new SoundBlocker());
+        add(new StaffList());
+        add(new Troubleshooting());
         add(new Spam());
         add(new Swarm());
     }
