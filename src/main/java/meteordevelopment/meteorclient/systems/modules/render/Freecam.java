@@ -13,6 +13,10 @@ import meteordevelopment.meteorclient.events.meteor.MouseClickEvent;
 import meteordevelopment.meteorclient.events.meteor.MouseScrollEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.render.Render2DEvent;
+import meteordevelopment.meteorclient.events.render.Render3DEvent;
+import meteordevelopment.meteorclient.events.world.BlockUpdateEvent;
+import meteordevelopment.meteorclient.events.world.ChunkDataEvent;
+import meteordevelopment.meteorclient.events.world.ChunkUnloadingEvent;
 import meteordevelopment.meteorclient.events.world.ChunkOcclusionEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.pathing.PathManagers;
@@ -20,6 +24,7 @@ import meteordevelopment.meteorclient.renderer.Renderer2D;
 import meteordevelopment.meteorclient.settings.BoolSetting;
 import meteordevelopment.meteorclient.settings.ColorSetting;
 import meteordevelopment.meteorclient.settings.DoubleSetting;
+import meteordevelopment.meteorclient.settings.IntSetting;
 import meteordevelopment.meteorclient.settings.Setting;
 import meteordevelopment.meteorclient.settings.SettingGroup;
 import meteordevelopment.meteorclient.systems.modules.Categories;
@@ -158,6 +163,24 @@ public class Freecam extends Module {
         .build()
     );
 
+    private final Setting<Boolean> highlightTunnels = sgVisuals.add(new BoolSetting.Builder()
+        .name("highlight-tunnels")
+        .description("Mark narrow passages, including corners and dead ends, around the camera in loaded chunks.")
+        .defaultValue(false)
+        .onChanged(_ -> clearTunnels())
+        .build()
+    );
+
+    private final Setting<Integer> tunnelScanRadius = sgVisuals.add(new IntSetting.Builder()
+        .name("tunnel-scan-radius")
+        .description("Horizontal tunnel scan radius in chunks around the camera. Zero scans all loaded chunks at nearby heights.")
+        .defaultValue(4)
+        .range(0, 32)
+        .sliderRange(0, 32)
+        .visible(highlightTunnels::get)
+        .build()
+    );
+
     private final Setting<Boolean> baritoneClick = sgPathing.add(new BoolSetting.Builder()
         .name("click-to-path")
         .description("Sets a pathfinding goal to any block/entity you click at.")
@@ -174,6 +197,8 @@ public class Freecam extends Module {
 
     public final Vector3d pos = new Vector3d();
     public final Vector3d prevPos = new Vector3d();
+    private final RaidViewFollow raidFollow = new RaidViewFollow();
+    private final FreecamTunnelOverlay tunnels = new FreecamTunnelOverlay();
 
     private CameraType perspective;
     private double speedValue;
@@ -197,6 +222,7 @@ public class Freecam extends Module {
 
     @Override
     public void onActivate() {
+        raidFollow.clear();
         fovScale = mc.options.fovEffectScale().get();
         bobView = mc.options.bobView().get();
         if (staticView.get()) {
@@ -237,6 +263,8 @@ public class Freecam extends Module {
 
     @Override
     public void onDeactivate() {
+        raidFollow.clear();
+        clearTunnels();
         if (reloadChunks.get()) {
             mc.execute(mc.levelExtractor::allChanged);
         }
@@ -392,8 +420,43 @@ public class Freecam extends Module {
             velY -= s * speedValue;
         }
 
+        Vec3 bodyMovement = raidFollow.update(Modules.get().get(RaidView.class).followsPlayer(), mc.level, mc.player,
+            mc.player == null ? null : mc.player.position());
         prevPos.set(pos);
-        pos.set(pos.x + velX, pos.y + velY, pos.z + velZ);
+        pos.set(pos.x + velX + bodyMovement.x, pos.y + velY + bodyMovement.y, pos.z + velZ + bodyMovement.z);
+        if (wantsTunnelOverlay() && mc.level != null) {
+            tunnels.scan(mc.level, BlockPos.containing(pos.x, pos.y, pos.z), tunnelScanRadius.get());
+        }
+    }
+
+    public boolean wantsTunnelOverlay() { return isActive() && highlightTunnels.get(); }
+
+    private void clearTunnels() { tunnels.clear(); }
+
+    @EventHandler
+    private void onTunnelRender(Render3DEvent event) {
+        if (wantsTunnelOverlay() && mc.level != null) tunnels.render(mc.level, event.renderer);
+    }
+
+    @EventHandler
+    private void onTunnelBlock(BlockUpdateEvent event) {
+        if (wantsTunnelOverlay() && mc.level != null) tunnels.blockChanged(mc.level, event.pos, event.oldState, event.newState);
+    }
+
+    @EventHandler
+    private void onTunnelChunk(ChunkDataEvent event) {
+        if (wantsTunnelOverlay() && mc.level != null) {
+            var chunk = event.chunk().getPos();
+            tunnels.chunkChanged(mc.level, chunk.x(), chunk.z());
+        }
+    }
+
+    @EventHandler
+    private void onTunnelChunkUnload(ChunkUnloadingEvent event) {
+        if (wantsTunnelOverlay() && mc.level != null) {
+            var chunk = event.chunk().getPos();
+            tunnels.chunkChanged(mc.level, chunk.x(), chunk.z());
+        }
     }
 
     @EventHandler(priority = EventPriority.HIGH)
@@ -515,6 +578,7 @@ public class Freecam extends Module {
 
     @EventHandler
     private void onGameLeft(GameLeftEvent event) {
+        clearTunnels();
         if (!toggleOnLog.get()) return;
 
         toggle();

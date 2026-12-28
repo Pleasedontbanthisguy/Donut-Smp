@@ -5,6 +5,7 @@
 
 package meteordevelopment.meteorclient.systems.modules.render;
 
+import meteordevelopment.meteorclient.utils.world.ChunkSectionScan;
 import meteordevelopment.meteorclient.utils.world.StorageBlocks;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
@@ -25,7 +26,6 @@ import java.util.function.Predicate;
 /** Index of storage positions in the block states of loaded client chunks. */
 final class StorageBlockStates {
     private static final int CHUNK_SCAN_SLICE = 1024;
-    private static final int INITIAL_SCAN_PREFIX = 64;
 
     // Completed entries must not keep unloaded chunks alive. Only pending scans own a chunk reference.
     private final Map<LevelChunk, Set<BlockPos>> positions = new WeakHashMap<>();
@@ -74,17 +74,13 @@ final class StorageBlockStates {
     void restart(LevelChunk chunk) {
         Set<BlockPos> known = positions.remove(chunk);
         Pending current = pending.get(chunk.getPos());
-        if (known == null && current != null && current.chunk == chunk) known = current.scan.positions;
+        Set<BlockPos> candidates = new HashSet<>();
+        if (known != null) candidates.addAll(known);
+        if (current != null && current.chunk == chunk) current.scan.copyRecheckCandidates(candidates);
         int firstY = chunk.getSectionYFromSectionIndex(0);
-        // The first 64 blocks of the first section are already reached almost immediately.
-        BlockPos[] recheck = known == null ? new BlockPos[0] : known.stream()
-            .filter(pos -> (pos.getY() >> 4) != firstY || sectionOffset(pos) >= INITIAL_SCAN_PREFIX)
-            .toArray(BlockPos[]::new);
+        // Candidates remain hidden until checked against the refreshed chunk.
+        BlockPos[] recheck = candidates.toArray(BlockPos[]::new);
         pending.putLast(chunk.getPos(), new Pending(chunk, new Scan(chunk.getPos(), firstY, isStorage, recheck)));
-    }
-
-    private static int sectionOffset(BlockPos pos) {
-        return (pos.getX() & 15) | ((pos.getZ() & 15) << 4) | ((pos.getY() & 15) << 8);
     }
 
     int tick(int budget, Function<ChunkPos, LevelChunk> loaded) {
@@ -131,65 +127,54 @@ final class StorageBlockStates {
 
     static final class Scan {
         final Set<BlockPos> positions = new HashSet<>();
-        private final int baseX, baseZ, firstSectionY;
+        private final int firstSectionY;
         private final Predicate<BlockState> isStorage;
-        private final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        private final ChunkSectionScan terrain;
         private final BlockPos[] recheck;
-        private int section, offset, recheckOffset;
-        private boolean inspectSection, scanTurn;
+        private int recheckOffset;
+        private boolean scanTurn;
 
         Scan(ChunkPos pos, int firstSectionY, Predicate<BlockState> isStorage) {
             this(pos, firstSectionY, isStorage, new BlockPos[0]);
         }
 
         Scan(ChunkPos pos, int firstSectionY, Predicate<BlockState> isStorage, BlockPos[] recheck) {
-            baseX = pos.getMinBlockX();
-            baseZ = pos.getMinBlockZ();
             this.firstSectionY = firstSectionY;
             this.isStorage = isStorage;
+            this.terrain = new ChunkSectionScan(pos, firstSectionY, isStorage, (found, state) -> positions.add(found));
             this.recheck = recheck;
         }
 
-        boolean done(int sectionCount) { return section >= sectionCount && recheckOffset >= recheck.length; }
+        boolean done(int sectionCount) { return terrain.done(sectionCount) && recheckOffset >= recheck.length; }
 
-        // A palette check and each individual block read each consume one unit.
+        void copyRecheckCandidates(Set<BlockPos> candidates) {
+            candidates.addAll(positions);
+            for (int i = recheckOffset; i < recheck.length; i++) candidates.add(recheck[i]);
+        }
+
         int advance(LevelChunkSection[] sections, int budget) {
             int used = 0;
             while (used < budget && !done(sections.length)) {
-                used++;
-                // Alternate rechecks and the normal scan so a dense prior index cannot starve newly added storage.
-                if (recheckOffset < recheck.length && (!scanTurn || section >= sections.length)) {
-                    BlockPos previous = recheck[recheckOffset++];
-                    int index = (previous.getY() >> 4) - firstSectionY;
-                    if (index >= 0 && index < sections.length
-                        && isStorage.test(sections[index].getBlockState(previous.getX() & 15, previous.getY() & 15, previous.getZ() & 15))) {
-                        positions.add(previous);
-                    } else positions.remove(previous);
+                // Interleave the two paths on chunk refresh; neither may starve the other.
+                if (recheckOffset < recheck.length && (!scanTurn || terrain.done(sections.length))) {
+                    recheck(sections, recheck[recheckOffset++]);
+                    used++;
                     scanTurn = true;
-                    continue;
-                }
-
-                scanTurn = false;
-                LevelChunkSection part = sections[section];
-                if (!inspectSection) {
-                    if (part.hasOnlyAir() || !part.maybeHas(isStorage)) section++;
-                    else inspectSection = true;
-                    continue;
-                }
-
-                int x = offset & 15, z = (offset >> 4) & 15, y = offset >> 8;
-                BlockState state = part.getBlockState(x, y, z);
-                if (isStorage.test(state)) {
-                    cursor.set(baseX + x, SectionPos.sectionToBlockCoord(firstSectionY + section) + y, baseZ + z);
-                    positions.add(cursor.immutable());
-                }
-                if (++offset == 4096) {
-                    offset = 0;
-                    section++;
-                    inspectSection = false;
+                } else {
+                    int allowance = recheckOffset < recheck.length ? 1 : budget - used;
+                    used += terrain.advance(sections, allowance);
+                    scanTurn = false;
                 }
             }
             return used;
+        }
+
+        private void recheck(LevelChunkSection[] sections, BlockPos pos) {
+            int index = SectionPos.blockToSectionCoord(pos.getY()) - firstSectionY;
+            if (index >= 0 && index < sections.length && isStorage.test(sections[index].getBlockState(
+                SectionPos.sectionRelative(pos.getX()), SectionPos.sectionRelative(pos.getY()), SectionPos.sectionRelative(pos.getZ())))) {
+                positions.add(pos);
+            } else positions.remove(pos);
         }
     }
 }

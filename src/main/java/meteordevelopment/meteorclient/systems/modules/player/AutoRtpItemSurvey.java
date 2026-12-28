@@ -12,6 +12,8 @@ final class AutoRtpItemSurvey {
 
     private int remaining;
     private int untilSample;
+    private int sinceSample;
+    private boolean requested;
 
     record Step(boolean sample, boolean waiting) {}
 
@@ -26,11 +28,20 @@ final class AutoRtpItemSurvey {
         if (ticks < 0) throw new IllegalArgumentException("ticks must not be negative");
         remaining = ticks;
         untilSample = 0;
+        sinceSample = 2;
+        requested = false;
     }
 
+    void requestSample() { requested = true; }
+
     Step tick() {
-        boolean sample = --untilSample <= 0 || remaining == 1;
-        if (sample) untilSample = 20;
+        if (sinceSample < 2) sinceSample++;
+        boolean sample = --untilSample <= 0 || remaining == 1 || requested && sinceSample >= 2;
+        if (sample) {
+            untilSample = 20;
+            sinceSample = 0;
+            requested = false;
+        }
         boolean waiting = remaining > 0;
         if (waiting) remaining--;
         return new Step(sample, waiting);

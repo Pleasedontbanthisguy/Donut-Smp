@@ -12,6 +12,7 @@ public final class AutoRtpJournalTest {
     public static void main(String[] args) {
         rejectsInvalidEntries();
         retainsRecentTripsInOrder();
+        retainsTripNumbersBeyondIntegerRange();
         snapshotsAndPositionsAreImmutable();
         calculatesLongDistanceWithoutOverflow();
         independentSessionsCanBeCleared();
@@ -38,6 +39,14 @@ public final class AutoRtpJournalTest {
         check(journal.newestFirst().equals(List.of(trip(4), trip(3), trip(2))), "bounded reverse order");
         check(!journal.contains(trip(1)), "oldest trip was not evicted");
         check(journal.contains(trip(4)), "latest trip missing");
+    }
+
+    private static void retainsTripNumbersBeyondIntegerRange() {
+        AutoRtpJournal journal = new AutoRtpJournal(2);
+        journal.add(new AutoRtpJournal.Trip(Integer.MAX_VALUE, BlockPos.ZERO, BlockPos.ZERO));
+        journal.add(new AutoRtpJournal.Trip((long) Integer.MAX_VALUE + 1, BlockPos.ZERO, BlockPos.ZERO));
+        check(journal.newestFirst().getFirst().number() == (long) Integer.MAX_VALUE + 1,
+            "trip number must remain positive beyond integer range");
     }
 
     private static void snapshotsAndPositionsAreImmutable() {

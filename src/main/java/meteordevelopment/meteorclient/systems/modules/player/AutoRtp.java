@@ -6,6 +6,8 @@ package meteordevelopment.meteorclient.systems.modules.player;
 
 import meteordevelopment.meteorclient.MeteorClient;
 import meteordevelopment.meteorclient.events.game.GameLeftEvent;
+import meteordevelopment.meteorclient.events.entity.EntityAddedEvent;
+import meteordevelopment.meteorclient.events.packets.ServerDroppedItemDataEvent;
 import meteordevelopment.meteorclient.events.packets.ServerPositionChangeEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.gui.GuiTheme;
@@ -62,9 +64,6 @@ public final class AutoRtp extends Module {
     private final Setting<Integer> radius = settings.getDefaultGroup().add(new IntSetting.Builder()
         .name("radius").description("Maximum distance on each horizontal axis from your current position.")
         .defaultValue(512).range(16, 2048).sliderRange(16, 2048).build());
-    private final Setting<Integer> tripLimit = settings.getDefaultGroup().add(new IntSetting.Builder()
-        .name("trip-limit").description("Automatically stop after this many successful trips; zero is unlimited.")
-        .defaultValue(10).range(0, 100).sliderRange(0, 30).build());
     private final Setting<Integer> minHealth = settings.getDefaultGroup().add(new IntSetting.Builder()
         .name("minimum-hearts").description("Pause below this many hearts. Zero allows any health while alive.")
         .defaultValue(6).range(0, 10).sliderRange(0, 10).build());
@@ -102,7 +101,7 @@ public final class AutoRtp extends Module {
         .visible(stopOnItem::get).build());
     private final Setting<Integer> itemRange = settings.getDefaultGroup().add(new IntSetting.Builder()
         .name("item-range").description("Maximum distance in blocks; zero searches all loaded observations.")
-        .defaultValue(128).range(0, 512).sliderRange(0, 256).visible(stopOnItem::get).build());
+        .defaultValue(0).range(0, 2048).sliderRange(0, 512).visible(stopOnItem::get).build());
     private final Setting<Integer> itemWait = settings.getDefaultGroup().add(new IntSetting.Builder()
         .name("item-survey-seconds").description("Time to observe received items after each arrival.")
         .defaultValue(5).range(1, 60).sliderRange(1, 30).visible(stopOnItem::get).build());
@@ -128,11 +127,23 @@ public final class AutoRtp extends Module {
     private int itemArrivalWait;
     private BlockPos itemArrival;
     private boolean itemSearchWasEnabled;
-    private int trips;
+    private long trips;
     private String status = "Waiting for world";
 
     public AutoRtp() {
         super(Categories.Player, "auto-rtp", "Relocates periodically and can stop on selected items received by the client.");
+    }
+
+    public boolean wantsItemUpdates() { return isActive() && stopOnItem.get(); }
+
+    @EventHandler
+    private void onItemAdded(EntityAddedEvent event) { requestItemSample(event.entity); }
+
+    @EventHandler
+    private void onItemData(ServerDroppedItemDataEvent event) { requestItemSample(event.entity()); }
+
+    private void requestItemSample(Entity entity) {
+        if (wantsItemUpdates() && entity instanceof ItemEntity && entity.level() == mc.level) itemSurvey.requestSample();
     }
 
     @Override
@@ -251,10 +262,6 @@ public final class AutoRtp extends Module {
             surveyTicks = 0;
             awaitingArrival = null;
         }
-        if (limitReached()) {
-            stop("Trip limit reached.");
-            return;
-        }
         if (!timer.tick(true, interval.get() * 20)) {
             status = progress() + " | " + timer.remainingSeconds(interval.get() * 20) + "s";
             return;
@@ -344,7 +351,6 @@ public final class AutoRtp extends Module {
                 surveyReady = false;
                 surveyTicks = 0;
                 startItemSurvey(destination);
-                if (limitReached() && !stopOnItem.get() && !stopOnLead.get()) stop("Trip limit reached.");
             } else timer.interrupted();
         });
     }
@@ -404,7 +410,6 @@ public final class AutoRtp extends Module {
             surveyTicks = 0;
             awaitingArrival = destination;
             startItemSurvey(destination);
-            if (limitReached() && !stopOnItem.get() && !stopOnLead.get()) stop("Trip limit reached.");
             return;
         }
         if (++remoteElapsed >= remoteTimeout.get() * 20) {
@@ -421,10 +426,6 @@ public final class AutoRtp extends Module {
         remoteArrival.clear();
         remoteOrigin = null;
         remoteElapsed = 0;
-    }
-
-    private boolean limitReached() {
-        return tripLimit.get() > 0 && trips >= tripLimit.get();
     }
 
     private void startItemSurvey(BlockPos destination) {
@@ -615,7 +616,7 @@ public final class AutoRtp extends Module {
     }
 
     private String progress() {
-        return trips + "/" + (tripLimit.get() == 0 ? "unlimited" : tripLimit.get());
+        return trips + " trips";
     }
 
     @Override

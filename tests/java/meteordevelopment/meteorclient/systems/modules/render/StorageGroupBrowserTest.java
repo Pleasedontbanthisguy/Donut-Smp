@@ -18,6 +18,12 @@ public final class StorageGroupBrowserTest {
         check(entries.get(0).group().equals(negative) && entries.get(1).group().equals(positive)
             && entries.get(2).group().equals(farther), "groups ordered by distance with stable coordinate ties");
         check(entries.getFirst().center().equals(new BlockPos(-2, 64, 0)), "negative center uses floor coordinates");
+        var largest = StorageGroupBrowser.order(List.of(positive, negative, farther), 0.5, 64.5, 0.5, StorageGroupBrowser.Order.Largest);
+        check(largest.get(0).group().equals(farther) && largest.get(1).group().equals(positive)
+            && largest.get(2).group().equals(negative), "largest groups are shown before nearer smaller groups");
+        var tied = new StorageClusters.Group(10.5, 64.5, 0.5, 8);
+        largest = StorageGroupBrowser.order(List.of(farther, tied), 0.5, 64.5, 0.5, StorageGroupBrowser.Order.Largest);
+        check(largest.getFirst().group().equals(tied), "largest-first ties prefer nearer groups");
         check(StorageGroupBrowser.nearest(List.of(farther), Double.NaN, 0, 0).isEmpty(), "invalid origin is ignored");
         check(StorageGroupBrowser.isFresh(100, 100, 110, 10), "age at limit is accepted");
         check(!StorageGroupBrowser.isFresh(100, 100, 111, 10), "expired snapshots are rejected");

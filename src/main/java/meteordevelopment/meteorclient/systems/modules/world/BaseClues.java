@@ -22,7 +22,9 @@ final class BaseClues {
             || b == Blocks.OBSERVER || b == Blocks.PISTON || b == Blocks.STICKY_PISTON
             || b == Blocks.LEVER || b == Blocks.DAYLIGHT_DETECTOR || b == Blocks.TARGET
             || b == Blocks.TRIPWIRE_HOOK || b == Blocks.POWERED_RAIL
-            || b == Blocks.DETECTOR_RAIL || b == Blocks.ACTIVATOR_RAIL;
+            || b == Blocks.DETECTOR_RAIL || b == Blocks.ACTIVATOR_RAIL
+            || b == Blocks.REDSTONE_TORCH || b == Blocks.REDSTONE_WALL_TORCH
+            || b == Blocks.REDSTONE_LAMP || b == Blocks.REDSTONE_BLOCK;
     }
 
     static boolean isCrop(Block b) {

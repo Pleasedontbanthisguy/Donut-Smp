@@ -596,7 +596,8 @@ public class KillAura extends Module {
 
         if (!entities.get().contains(entity.getType())) return KillAuraTargetSearch.Reason.TypeNotSelected;
         if (ignoreNamed.get() && entity.hasCustomName()) return KillAuraTargetSearch.Reason.Named;
-        if (!PlayerUtils.isWithin(entity, wallsRange.get()) && !PlayerUtils.canSeeEntity(entity) && !canSeeBody(entity))
+        if (!PlayerUtils.isWithin(entity, wallsRange.get()) && !PlayerUtils.canSeeEntity(entity) && !canSeeBody(entity)
+            && KillAuraAim.visibleSide(entity.getBoundingBox(), this::canSeePoint) == null)
             return KillAuraTargetSearch.Reason.Obstructed;
         if (ignoreTamed.get()) {
             if (entity instanceof OwnableEntity tameable
@@ -651,7 +652,9 @@ public class KillAura extends Module {
         Vec3 head = new Vec3(entity.getX(), Math.clamp(entity.getEyeY(), box.minY + inset, box.maxY - inset), entity.getZ());
         if (canSeePoint(head)) return head;
         Vec3 feet = new Vec3(entity.getX(), box.minY + inset, entity.getZ());
-        return canSeePoint(feet) ? feet : body;
+        if (canSeePoint(feet)) return feet;
+        Vec3 side = KillAuraAim.visibleSide(box, this::canSeePoint);
+        return side != null ? side : body;
     }
 
     private boolean delayCheck() {

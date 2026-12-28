@@ -15,6 +15,7 @@ import meteordevelopment.meteorclient.systems.hud.HudRenderer;
 import meteordevelopment.meteorclient.utils.misc.MeteorStarscript;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
+import net.minecraft.nbt.CompoundTag;
 import org.meteordev.starscript.Script;
 import org.meteordev.starscript.Section;
 import org.meteordev.starscript.compiler.Compiler;
@@ -143,6 +144,13 @@ public class TextHud extends HudElement {
         super(info);
 
         needsCompile = true;
+    }
+
+    @Override
+    public TextHud fromTag(CompoundTag tag) {
+        super.fromTag(tag);
+        if (info == MeteorTextHud.INFO && MeteorTextHud.LEGACY_PING_TEXT.equals(text.get())) text.set(MeteorTextHud.PING_TEXT);
+        return this;
     }
 
     private void recompile() {

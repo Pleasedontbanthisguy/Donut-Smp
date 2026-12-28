@@ -43,6 +43,7 @@ public final class StorageBlockStatesTest {
         testRefreshRechecksKnownPositions();
         testRefreshInterleavesAndTracksUpdates();
         testUnloadDropsOnlyTheExactChunk();
+        testRepeatedRefreshAcrossBusyChunks();
         var furnace = Blocks.FURNACE.defaultBlockState();
         check(StorageBlockStates.type(furnace) == BlockEntityTypes.FURNACE && !StorageBlocks.isChunkEvidence(furnace),
             "Storage ESP can show furnaces without counting them as storage evidence in Chunk Insights");
@@ -164,7 +165,8 @@ public final class StorageBlockStatesTest {
         index.tick(2, loaded::get);
         check(index.positions(second).contains(secondMarker) && index.positions(first).isEmpty(),
             "refreshing a chunk moves its new scan behind existing work");
-        index.tick(8192, loaded::get);
+        // A refresh may also recheck previously observed positions.
+        index.tick(8194, loaded::get);
         check(index.positions(first).contains(firstMarker) && index.positions(second).contains(secondMarker),
             "both scans keep their results when complete");
     }
@@ -248,6 +250,43 @@ public final class StorageBlockStatesTest {
         index.forget(replacement);
         check(index.positions(replacement).isEmpty() && !index.isPending(replacement),
             "unload immediately drops pending positions and work");
+    }
+
+    private static void testRepeatedRefreshAcrossBusyChunks() {
+        var index = new StorageBlockStates(state -> state.is(Blocks.CHEST));
+        var chunks = new java.util.HashMap<ChunkPos, TestChunk>();
+        for (int x = 0; x < 64; x++) {
+            var blocks = section();
+            blocks.setBlockState(0, 0, 0, Blocks.CHEST.defaultBlockState());
+            blocks.setBlockState(15, 15, 15, Blocks.CHEST.defaultBlockState());
+            var chunk = fakeChunk(new ChunkPos(x, 0), blocks);
+            chunks.put(chunk.getPos(), chunk);
+            index.queue(chunk);
+        }
+        for (int tick = 0; index.pendingChunkCount() > 0 && tick < 100; tick++)
+            check(index.tick(8192, chunks::get) <= 8192, "initial scans respect budget");
+        check(index.pendingChunkCount() == 0, "busy initial scan drains");
+
+        for (var chunk : chunks.values()) {
+            check(index.positions(chunk).size() == 2, "both chests initially indexed");
+            index.restart(chunk);
+            index.restart(chunk);
+            check(index.positions(chunk).isEmpty(), "refresh cannot expose unverified stale positions");
+        }
+        var changed = chunks.get(new ChunkPos(0, 0));
+        changed.parts[0].setBlockState(15, 15, 15, Blocks.STONE.defaultBlockState());
+        var removed = new BlockPos(15, -49, 15);
+        for (int tick = 0; tick < 8; tick++)
+            check(index.tick(8192, chunks::get) <= 8192, "refresh scans respect budget");
+        for (var chunk : chunks.values()) {
+            var early = new BlockPos(chunk.getPos().getMinBlockX(), -64, 0);
+            var late = early.offset(15, 15, 15);
+            check(index.positions(chunk).contains(early), "early chest recovered after consecutive refreshes");
+            if (chunk == changed) check(!index.positions(chunk).contains(removed), "changed storage must not reappear");
+            else check(index.positions(chunk).contains(late), "late chest recovered after consecutive refreshes");
+        }
+        for (int tick = 0; index.pendingChunkCount() > 0 && tick < 100; tick++) index.tick(8192, chunks::get);
+        check(index.pendingChunkCount() == 0, "busy refresh scans drain");
     }
 
     private static TestChunk fakeChunk(ChunkPos pos, LevelChunkSection blocks) {

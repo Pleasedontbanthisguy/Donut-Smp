@@ -52,6 +52,11 @@ public final class WorldMarkerLabelLayout {
 
     /** Places a label close to its anchor, or leaves it out when that area is crowded. */
     public Rect tryPlaceNear(double anchorX, double anchorY, double width, double height, double screenWidth, double screenHeight, double topInset, double bottomInset) {
+        return tryPlaceNear(anchorX, anchorY, width, height, screenWidth, screenHeight, topInset, bottomInset, false);
+    }
+
+    /** Optionally also searches just below the anchor when the space above is crowded. */
+    public Rect tryPlaceNear(double anchorX, double anchorY, double width, double height, double screenWidth, double screenHeight, double topInset, double bottomInset, boolean allowBelow) {
         if (!validPlacement(anchorX, anchorY, width, height, screenWidth, screenHeight, topInset, bottomInset)
             || width > screenWidth) return null;
         double minTop = Math.max(0, topInset);
@@ -81,6 +86,22 @@ public final class WorldMarkerLabelLayout {
                     if (top < minTop) break;
                     if (nextTop(shiftedLeft, top, width, height, true) == top) {
                         return add(new Rect(shiftedLeft, top, width, height));
+                    }
+                }
+            }
+        }
+        if (allowBelow) {
+            for (int step = 0; step <= 2; step++) {
+                double shift = maxShift * step / 2;
+                for (int direction = -1; direction <= 1; direction += 2) {
+                    if (step == 0 && direction == 1) continue;
+                    double shiftedLeft = clamp(left + direction * shift, 0, maxLeft);
+                    for (int row = 1; row <= 3; row++) {
+                        double top = desiredTop + row * (height + GAP);
+                        if (top > maxTop) break;
+                        if (nextTop(shiftedLeft, top, width, height, true) == top) {
+                            return add(new Rect(shiftedLeft, top, width, height));
+                        }
                     }
                 }
             }

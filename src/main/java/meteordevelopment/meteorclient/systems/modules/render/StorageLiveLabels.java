@@ -89,8 +89,22 @@ final class StorageLiveLabels {
         return entry.name() + " · " + distance + (distance == 1 ? " block" : " blocks");
     }
 
-    static String text(Entry entry) {
+    static String compactText(Entry entry, int playerY) {
         String label = compactText(entry);
+        return entry.blockPos() == null ? label : label + " · " + verticalOffset(entry.blockPos().getY(), playerY);
+    }
+
+    static String verticalOffset(int targetY, int playerY) {
+        long difference = (long) targetY - playerY;
+        if (difference == 0) return "same level";
+        return Math.abs(difference) + (difference > 0 ? " above" : " below");
+    }
+
+    static String text(Entry entry) {
+        return withDetail(entry, compactText(entry));
+    }
+
+    static String withDetail(Entry entry, String label) {
         return entry.detail() == null || entry.detail().isBlank() ? label : label + " · " + entry.detail();
     }
 }

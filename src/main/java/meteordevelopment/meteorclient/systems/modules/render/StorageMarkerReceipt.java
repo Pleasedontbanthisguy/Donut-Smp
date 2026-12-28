@@ -25,6 +25,9 @@ final class StorageMarkerReceipt {
         FallbackOff("Block state scan is off", "No block entity at this location"),
         NotIndexed("Storage is not indexed yet", "No marker in scan results"),
         Filtered("Storage filtered out", "Storage type excluded in settings"),
+        AboveHeightLimit("Storage above height limit", "Deep Storage settings"),
+        OutOfRange("Storage outside highlight range", "Highlight Range setting"),
+        Faded("Storage beyond fade distance", "Fade Distance setting"),
         HiddenOpened("Previously opened marker is hidden", "Opened Rendering settings"),
         Changed("Storage no longer reported here", "Current client block state"),
         Unloaded("Chunk is no longer loaded", "Current block is unknown");

@@ -12,9 +12,14 @@ import java.util.List;
 
 /** Orders observed group centers without treating them as confirmed storage blocks. */
 final class StorageGroupBrowser {
+    enum Order { Nearest, Largest }
     record Entry(StorageClusters.Group group, BlockPos center, double distanceSquared) {}
 
     static List<Entry> nearest(List<StorageClusters.Group> groups, double x, double y, double z) {
+        return order(groups, x, y, z, Order.Nearest);
+    }
+
+    static List<Entry> order(List<StorageClusters.Group> groups, double x, double y, double z, Order order) {
         if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) return List.of();
         List<Entry> result = new ArrayList<>();
         for (StorageClusters.Group group : groups) {
@@ -25,11 +30,14 @@ final class StorageGroupBrowser {
             if (!Double.isFinite(distance)) continue;
             result.add(new Entry(group, BlockPos.containing(group.x(), group.y(), group.z()), distance));
         }
-        result.sort(Comparator.comparingDouble(Entry::distanceSquared)
+        Comparator<Entry> nearest = Comparator.comparingDouble(Entry::distanceSquared)
             .thenComparingInt(entry -> entry.center().getX())
             .thenComparingInt(entry -> entry.center().getY())
             .thenComparingInt(entry -> entry.center().getZ())
-            .thenComparing(Comparator.comparingInt((Entry entry) -> entry.group().blocks()).reversed()));
+            .thenComparing(Comparator.comparingInt((Entry entry) -> entry.group().blocks()).reversed());
+        result.sort(order == Order.Largest
+            ? Comparator.comparingInt((Entry entry) -> entry.group().blocks()).reversed().thenComparing(nearest)
+            : nearest);
         return List.copyOf(result);
     }
 

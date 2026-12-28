@@ -23,13 +23,23 @@ public final class RaidView extends Module {
     private final Setting<Boolean> freecam = settings.getDefaultGroup().add(new BoolSetting.Builder()
         .name("enable-freecam").description("Enter Freecam when activating the raid view.")
         .defaultValue(true).build());
+    private final Setting<Boolean> followPlayer = settings.getDefaultGroup().add(new BoolSetting.Builder()
+        .name("follow-player").description("Move Freecam with your player while preserving the camera offset.")
+        .defaultValue(true).build());
+    private final Setting<Boolean> hideTerrainClues = settings.getDefaultGroup().add(new BoolSetting.Builder()
+        .name("hide-terrain-clues").description("Hide Chunk Insights and Cleared Areas while Raid View is active. Storage markers stay on. Takes effect the next time Raid View is enabled.")
+        .defaultValue(false).build());
     private final Setting<Boolean> clearedAreas = settings.getDefaultGroup().add(new BoolSetting.Builder()
         .name("scan-cleared-areas").description("Scan nearby received chunks for possible floors and shafts, and include floors in base leads.")
-        .defaultValue(true).build());
+        .defaultValue(true).visible(() -> !hideTerrainClues.get()).build());
     private RaidViewSession session;
 
     public RaidView() {
         super(Categories.Render, "raid-view", "Temporarily coordinate chunk clues, storage markers, Xray, and Freecam.");
+    }
+
+    boolean followsPlayer() {
+        return isActive() && followPlayer.get();
     }
 
     @Override
@@ -44,21 +54,24 @@ public final class RaidView extends Module {
         ClearedAreas cleared = modules.get(ClearedAreas.class);
         RaidViewSession next = new RaidViewSession();
         try {
-            setting(next, insights, "view", ChunkInsights.View.class, ChunkInsights.View.Activity);
-            setting(next, insights, "activity-grid", Boolean.class, true);
-            setting(next, insights, "base-leads", Boolean.class, true);
-            if (freecam.get()) setting(next, insights, "prioritize-camera-scans", Boolean.class, true);
+            boolean showClues = !hideTerrainClues.get();
+            if (showClues) {
+                setting(next, insights, "view", ChunkInsights.View.class, ChunkInsights.View.Activity);
+                setting(next, insights, "activity-grid", Boolean.class, true);
+                setting(next, insights, "base-leads", Boolean.class, true);
+                if (freecam.get()) setting(next, insights, "prioritize-camera-scans", Boolean.class, true);
+                if (clearedAreas.get() && freecam.get()) {
+                    setting(next, cleared, "scan-origin", ClearedAreas.ScanOrigin.class, ClearedAreas.ScanOrigin.Camera);
+                }
+            }
             setting(next, storage, "storage-groups", Boolean.class, true);
             setting(next, storage, "individual-beams", Boolean.class, true);
-            if (clearedAreas.get() && freecam.get()) {
-                setting(next, cleared, "scan-origin", ClearedAreas.ScanOrigin.class, ClearedAreas.ScanOrigin.Camera);
-            }
             // Xray's existing behavior gives an active Wall Hack precedence over its whitelist.
             module(next, wallHack, false);
             module(next, xray, true);
             module(next, storage, true);
-            module(next, insights, true);
-            if (clearedAreas.get()) module(next, cleared, true);
+            module(next, insights, showClues);
+            if (!showClues || clearedAreas.get()) module(next, cleared, showClues);
             if (freecam.get()) module(next, camera, true);
             session = next;
         } catch (RuntimeException error) {

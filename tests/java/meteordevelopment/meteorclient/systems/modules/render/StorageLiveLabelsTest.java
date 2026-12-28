@@ -64,6 +64,12 @@ public final class StorageLiveLabelsTest {
         check(labels.nearestFirst().getFirst().itemSource() == ReceivedItemFinder.Source.Shelf,
             "source identity is retained for duplicate-label suppression");
         var shelfLabel = labels.nearestFirst().getFirst();
+        check(StorageLiveLabels.compactText(shelfLabel, 64).equals("Shelf · 1 block · 62 below"),
+            "depth uses the storage block level rather than the label anchor");
+        check(StorageLiveLabels.verticalOffset(0, -4).equals("4 above")
+            && StorageLiveLabels.verticalOffset(-30, -30).equals("same level"), "above and same level stay correct below Y zero");
+        check(StorageLiveLabels.compactText(nearest.getFirst(), 64).equals(StorageLiveLabels.compactText(nearest.getFirst())),
+            "positions without a storage block level do not claim a depth");
         check(StorageLiveLabels.sameSource(shelfLabel, ReceivedItemFinder.Source.Shelf), "same-source match can replace the live label");
         check(!StorageLiveLabels.sameSource(shelfLabel, ReceivedItemFinder.Source.ShulkerItem), "shulker item does not hide a block label");
         check(!StorageLiveLabels.sameSource(shelfLabel, null), "no placed marker leaves the live label visible");

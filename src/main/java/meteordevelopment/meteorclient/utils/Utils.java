@@ -84,6 +84,7 @@ public class Utils {
     public static boolean isReleasingTrident;
     public static boolean rendering3D = true;
     public static double frameTime;
+    public static long renderFrameId;
     public static Screen screenToOpen;
 
     private static final ProjectionMatrixBuffer matrixBuffer = new ProjectionMatrixBuffer("meteor-projection-matrix");

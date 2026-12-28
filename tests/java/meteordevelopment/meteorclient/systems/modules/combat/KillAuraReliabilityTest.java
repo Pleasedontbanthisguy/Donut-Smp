@@ -13,10 +13,28 @@ public final class KillAuraReliabilityTest {
         gradualTurns();
         wrappingAndInvalidInput();
         hitboxAlignment();
+        exposedSides();
         earlyHitboxAlignment();
         randomizedConvergence();
         easedTurns();
         cooldownAndTimeUpdates();
+    }
+
+    private static void exposedSides() {
+        AABB box = new AABB(-0.3, 0, 3, 0.3, 2, 3.6);
+        int[] checks = {0};
+        Vec3 side = KillAuraAim.visibleSide(box, point -> {
+            checks[0]++;
+            return point.x > 0.2;
+        });
+        check(side != null && side.x > 0.2 && side.x < box.maxX && side.y == 1 && side.z == 3.3,
+            "an exposed side yields a point inside the observed hitbox");
+        check(checks[0] == 2, "the search stops when it finds a visible side");
+        checks[0] = 0;
+        check(KillAuraAim.visibleSide(box, point -> { checks[0]++; return false; }) == null && checks[0] == 4,
+            "a fully hidden target has no side aim and uses a bounded search");
+        check(KillAuraAim.visibleSide(new AABB(0, 0, 0, 0, 1, 1), point -> true) == null,
+            "degenerate hitboxes cannot produce an aim point");
     }
 
     private static void hitboxAlignment() {

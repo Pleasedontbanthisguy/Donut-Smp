@@ -30,6 +30,14 @@ public final class BaseLeadClustersTest {
             "explain the score using distinct categories");
         check(BaseLeadClusters.find(List.of(right.snapshot(), left.snapshot()), List.of()).equals(leads), "stable ordering across chunk scan order");
         check(BaseLeadClusters.find(List.of(left.snapshot()), List.of()).isEmpty(), "unloaded/missing neighbors supply no clues");
+        var redstoneLead = new BaseLeadClusters.Accumulator();
+        put(redstoneLead, Blocks.CHEST, 0, 0, 0);
+        put(redstoneLead, Blocks.CRAFTING_TABLE, 1, 0, 0);
+        put(redstoneLead, Blocks.REDSTONE_TORCH, 2, 0, 0);
+        put(redstoneLead, Blocks.REDSTONE_LAMP, 3, 0, 0);
+        var redstoneLeads = BaseLeadClusters.find(List.of(redstoneLead.snapshot()), List.of());
+        check(redstoneLeads.size() == 1 && redstoneLeads.getFirst().evidence().contains(BaseLeadClusters.Kind.REDSTONE),
+            "new redstone components contribute to mixed evidence leads");
         check(BaseLeadClusters.find(List.of(), List.of(new BlockPos(0, -20, 0))).isEmpty(), "a floor alone is not a base");
 
         var weak = new BaseLeadClusters.Accumulator();

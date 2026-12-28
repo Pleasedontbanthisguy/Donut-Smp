@@ -119,6 +119,7 @@ public class Hud extends System<Hud> implements Iterable<HudElement> {
 
         register(MeteorTextHud.INFO);
         register(ClientBadgeHud.INFO);
+        register(StatusPanelHud.INFO);
         register(ItemHud.INFO);
         register(InventoryHud.INFO);
         register(CompassHud.INFO);
@@ -199,10 +200,7 @@ public class Hud extends System<Hud> implements Iterable<HudElement> {
         // Top Left
         add(ClientBadgeHud.INFO, 4, 4, XAnchor.Left, YAnchor.Top);
         int statusTop = 4 + (int) Math.ceil(h * 2 + 8 * getTextScale()) + 4;
-        add(MeteorTextHud.FPS, 4, statusTop, XAnchor.Left, YAnchor.Top);
-        add(MeteorTextHud.TPS, 4, statusTop + h, XAnchor.Left, YAnchor.Top);
-        add(MeteorTextHud.PING, 4, statusTop + h * 2, XAnchor.Left, YAnchor.Top);
-        add(MeteorTextHud.SPEED, 4, statusTop + h * 3, XAnchor.Left, YAnchor.Top);
+        add(StatusPanelHud.INFO, 4, statusTop, XAnchor.Left, YAnchor.Top);
 
         // Top Right
         add(ActiveModulesHud.INFO, -4, 4, XAnchor.Right, YAnchor.Top);

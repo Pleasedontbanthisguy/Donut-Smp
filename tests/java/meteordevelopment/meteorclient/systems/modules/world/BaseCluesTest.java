@@ -16,7 +16,8 @@ public final class BaseCluesTest {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         for (Block block : new Block[] { Blocks.REDSTONE_WIRE, Blocks.REPEATER, Blocks.COMPARATOR,
-            Blocks.OBSERVER, Blocks.PISTON, Blocks.POWERED_RAIL, Blocks.LEVER }) {
+            Blocks.OBSERVER, Blocks.PISTON, Blocks.POWERED_RAIL, Blocks.LEVER,
+            Blocks.REDSTONE_TORCH, Blocks.REDSTONE_WALL_TORCH, Blocks.REDSTONE_LAMP, Blocks.REDSTONE_BLOCK }) {
             check(BaseClues.isCircuit(block), "circuit block: " + block);
             check(ChunkInsights.interesting(block.defaultBlockState()), "palette retains circuit block: " + block);
         }
@@ -48,6 +49,11 @@ public final class BaseCluesTest {
         }
         check(clues.score() == 6 && clues.circuits() == 103 && clues.crops() == 108, "scores are bounded while counts remain complete");
         check(new BaseClues().score() == 0, "a fresh scan does not retain previous clues");
+        BaseClues additional = new BaseClues();
+        additional.observe(Blocks.REDSTONE_TORCH, new BlockPos(0, 1, 0));
+        additional.observe(Blocks.REDSTONE_LAMP, new BlockPos(1, 1, 0));
+        additional.observe(Blocks.REDSTONE_BLOCK, new BlockPos(2, 1, 0));
+        check(additional.circuitMarker() != null && additional.score() == 3, "additional circuitry reaches the existing threshold");
         check(ChunkInsights.matches(ChunkInsights.View.Activity, ChunkInsights.Kind.CIRCUIT)
             && ChunkInsights.matches(ChunkInsights.View.Activity, ChunkInsights.Kind.FARM), "activity view displays new clues");
         check(!ChunkInsights.matches(ChunkInsights.View.Storage, ChunkInsights.Kind.FARM)

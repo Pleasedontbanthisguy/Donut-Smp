@@ -12,8 +12,47 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.function.Function;
+import java.util.function.ToDoubleFunction;
+
 /** Small, bounded camera movements and a check against the actual selected block face. */
 final class ScaffoldNaturalAim {
+    private static final double[] FACE_OFFSETS = {0.5, 0.2, 0.8};
+
+    /** Try the center first, then a small inset grid if the center is not visible. */
+    static Vec3 visibleAim(BlockPos target, BlockPos support, Direction face, BlockPos previewFloor,
+                           Vec3 eye, double reachSquared, Function<Vec3, BlockHitResult> clip,
+                           ToDoubleFunction<Vec3> turn) {
+        Vec3 best = null;
+        double bestTurn = Double.POSITIVE_INFINITY;
+        for (double u : FACE_OFFSETS) {
+            for (double v : FACE_OFFSETS) {
+                Vec3 aim = facePoint(support, face, u, v);
+                if (previewFloor != null && eye.distanceToSqr(aim) > reachSquared) continue;
+                BlockHitResult hit = clip.apply(aim);
+                if (!canAim(target, support, face, previewFloor, hit)
+                    || eye.distanceToSqr(hit.getLocation()) > reachSquared) continue;
+                // Preserve the original center-first behavior whenever it works.
+                if (u == 0.5 && v == 0.5) return aim;
+                double candidateTurn = turn.applyAsDouble(aim);
+                if (candidateTurn < bestTurn) {
+                    bestTurn = candidateTurn;
+                    best = aim;
+                }
+            }
+        }
+        return best;
+    }
+
+    private static Vec3 facePoint(BlockPos support, Direction face, double u, double v) {
+        double normal = face.getAxisDirection() == Direction.AxisDirection.POSITIVE ? 0.999 : 0.001;
+        return switch (face.getAxis()) {
+            case X -> new Vec3(support.getX() + normal, support.getY() + u, support.getZ() + v);
+            case Y -> new Vec3(support.getX() + u, support.getY() + normal, support.getZ() + v);
+            case Z -> new Vec3(support.getX() + u, support.getY() + v, support.getZ() + normal);
+        };
+    }
+
     static float yawStep(float current, float desired, float maximum) {
         return current + Math.clamp(Mth.wrapDegrees(desired - current), -maximum, maximum);
     }

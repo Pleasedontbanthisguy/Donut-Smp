@@ -8,6 +8,10 @@ package meteordevelopment.meteorclient.systems.modules.render;
 import meteordevelopment.meteorclient.events.render.Render2DEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.entity.EntityAddedEvent;
+import meteordevelopment.meteorclient.events.entity.EntityRemovedEvent;
+import meteordevelopment.meteorclient.events.packets.ServerDroppedItemDataEvent;
+import meteordevelopment.meteorclient.events.packets.ServerDroppedItemPickupEvent;
+import meteordevelopment.meteorclient.events.packets.ServerEntitySpawnEvent;
 import meteordevelopment.meteorclient.events.entity.EntityDestroyEvent;
 import meteordevelopment.meteorclient.events.game.GameLeftEvent;
 import meteordevelopment.meteorclient.events.meteor.KeyInputEvent;
@@ -29,6 +33,8 @@ import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.systems.modules.combat.KillAura;
 import meteordevelopment.meteorclient.systems.waypoints.Waypoint;
 import meteordevelopment.meteorclient.systems.waypoints.Waypoints;
+import meteordevelopment.markers.ServerMarkerPayload;
+import meteordevelopment.meteorclient.utils.Utils;
 import meteordevelopment.meteorclient.utils.entity.EntityUtils;
 import meteordevelopment.meteorclient.utils.entity.simulator.ProjectileEntitySimulator;
 import meteordevelopment.meteorclient.utils.entity.simulator.SimulationStep;
@@ -45,13 +51,19 @@ import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.util.Mth;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
+import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
+import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.EntityHitResult;
@@ -61,6 +73,7 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.item.ItemStack;
 import org.joml.Vector2d;
 import org.joml.Vector3d;
+import org.jspecify.annotations.Nullable;
 import net.minecraft.world.entity.Leashable;
 import net.minecraft.world.entity.LivingEntity;
 
@@ -73,14 +86,34 @@ import java.util.Locale;
 import java.util.PriorityQueue;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 public class ESP extends Module {
     private static final EquipmentSlot[] ARMOR_SLOTS = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
     private final ESPMotionHistory motionHistory = new ESPMotionHistory();
     private final ESPMotionSelection<Entity> motionSelection = new ESPMotionSelection<>(ESPMotionHistory.MAX_ENTITIES);
     private final PlayerSkeletonGeometry playerSkeletonGeometry = new PlayerSkeletonGeometry();
+    private final ESPPlayerPacketReports playerPacketReports = new ESPPlayerPacketReports();
+    private ClientLevel playerPacketLevel;
+    private ClientPacketListener playerPacketConnection;
+    private final Vector3d playerPacketLabel = new Vector3d();
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgColors = settings.createGroup("Colors");
+    private final SettingGroup sgPlayerPackets = settings.createGroup("Player Packet Reports");
+
+    private final Setting<Boolean> playerPacketMarkers = sgPlayerPackets.add(new BoolSetting.Builder()
+        .name("player-packet-reports")
+        .description("Show unverified player spawn packets that did not create a client entity; reported positions may be stale.")
+        .defaultValue(false).onChanged(enabled -> { if (!enabled) clearPlayerPacketReports(); }).build());
+    private final Setting<Integer> playerPacketSeconds = sgPlayerPackets.add(new IntSetting.Builder()
+        .name("player-packet-seconds").description("How long to retain each unverified player packet position.")
+        .defaultValue(20).range(1, 120).sliderRange(1, 60).visible(playerPacketMarkers::get).build());
+    private final Setting<Integer> playerPacketLimit = sgPlayerPackets.add(new IntSetting.Builder()
+        .name("player-packet-limit").description("Maximum number of unverified player packet markers to draw.")
+        .defaultValue(32).range(1, ESPPlayerPacketReports.CAPACITY).sliderRange(1, 128).visible(playerPacketMarkers::get).build());
+    private final Setting<SettingColor> playerPacketColor = sgColors.add(new ColorSetting.Builder()
+        .name("player-packet-color").description("Color for unverified server-reported player positions.")
+        .defaultValue(new SettingColor(255, 185, 80, 220)).visible(playerPacketMarkers::get).build());
 
     private final SettingGroup sgLive = settings.createGroup("Live Browser");
     private final SettingGroup sgFocus = settings.createGroup("Focus");
@@ -397,17 +430,24 @@ public class ESP extends Module {
 
     private final Setting<Integer> dropsSampleLimit = sgDrops.add(new IntSetting.Builder()
         .name("drop-sample-limit")
-        .description("Maximum nearest matching dropped entities retained per scan.")
-        .defaultValue(128)
-        .range(16, 256)
-        .sliderRange(16, 256)
+        .description("Maximum matching dropped entities retained per scan.")
+        .defaultValue(512)
+        .range(16, 4096)
+        .sliderRange(16, 4096)
+        .visible(dropsEnabled::get)
+        .build());
+
+    private final Setting<DropSampling> dropsSampling = sgDrops.add(new EnumSetting.Builder<DropSampling>()
+        .name("drop-sampling")
+        .description("Choose the nearest drops or a balanced sample of near and far tracked drops.")
+        .defaultValue(DropSampling.Balanced)
         .visible(dropsEnabled::get)
         .build());
 
     private final Setting<Integer> dropsInterval = sgDrops.add(new IntSetting.Builder()
         .name("drop-scan-interval")
         .description("Ticks between scans of loaded dropped items.")
-        .defaultValue(10)
+        .defaultValue(3)
         .range(1, 100)
         .sliderRange(1, 40)
         .visible(dropsEnabled::get)
@@ -415,8 +455,8 @@ public class ESP extends Module {
 
     private final Setting<DropOrder> dropsOrder = sgDrops.add(new EnumSetting.Builder<DropOrder>()
         .name("drop-order")
-        .description("Order stacks and item summaries by distance, item name, or count.")
-        .defaultValue(DropOrder.Nearest)
+        .description("Prioritize nearby and distant stacks, or order by distance, name, or count.")
+        .defaultValue(DropOrder.Balanced)
         .visible(dropsEnabled::get)
         .build());
 
@@ -450,6 +490,52 @@ public class ESP extends Module {
         .visible(dropsEnabled::get)
         .build());
 
+    private final Setting<Double> dropsLabelScale = sgDrops.add(new DoubleSetting.Builder()
+        .name("drop-label-scale")
+        .description("Size of dropped item labels and packet reports.")
+        .defaultValue(1.25)
+        .range(0.75, 2.0)
+        .sliderRange(0.75, 2.0)
+        .visible(() -> dropsEnabled.get() && dropsLabels.get())
+        .build());
+
+    private final Setting<Boolean> dropsBeams = sgDrops.add(new BoolSetting.Builder()
+        .name("drop-beams")
+        .description("Draw a short beam above each displayed dropped item.")
+        .defaultValue(true)
+        .visible(dropsEnabled::get)
+        .build());
+
+    private final Setting<Integer> dropsBeamHeight = sgDrops.add(new IntSetting.Builder()
+        .name("drop-beam-height")
+        .description("Height of the beam above each displayed dropped item.")
+        .defaultValue(8)
+        .range(1, 32)
+        .sliderRange(1, 32)
+        .visible(() -> dropsEnabled.get() && dropsBeams.get())
+        .build());
+
+    private final Setting<Boolean> dropsCountPanel = sgDrops.add(new BoolSetting.Builder()
+        .name("drop-count-panel")
+        .description("Show matching item and stack totals from the latest scan.")
+        .defaultValue(true)
+        .visible(dropsEnabled::get)
+        .build());
+
+    private final Setting<Boolean> dropsPacketReports = sgDrops.add(new BoolSetting.Builder()
+        .name("drop-packet-reports")
+        .description("Briefly mark earlier item spawn packets with unknown type and count. These reports are not included in totals.")
+        .defaultValue(true)
+        .visible(dropsEnabled::get)
+        .build());
+
+    private final Setting<Boolean> dropsPickupReports = sgDrops.add(new BoolSetting.Builder()
+        .name("drop-pickup-reports")
+        .description("Briefly show confirmed pickup packet amounts for known dropped items.")
+        .defaultValue(true)
+        .visible(dropsEnabled::get)
+        .build());
+
     private final Setting<Boolean> dropsEdges = sgDrops.add(new BoolSetting.Builder()
         .name("drop-edge-arrows")
         .description("Show direction arrows for matching drops outside the view.")
@@ -467,15 +553,15 @@ public class ESP extends Module {
     private final Setting<Integer> dropsDisplayLimit = sgDrops.add(new IntSetting.Builder()
         .name("drop-display-limit")
         .description("Maximum sampled drops drawn in the world and on the HUD.")
-        .defaultValue(16)
-        .range(1, 64)
-        .sliderRange(1, 48)
+        .defaultValue(64)
+        .range(1, 256)
+        .sliderRange(1, 256)
         .visible(dropsEnabled::get)
         .build());
 
     private final Setting<Boolean> dropsHistory = sgDrops.add(new BoolSetting.Builder()
         .name("drop-history")
-        .description("Remember positions that leave the nearest sample. This does not prove pickup or despawn.")
+        .description("Remember positions that leave the sample. This does not prove pickup or despawn.")
         .defaultValue(false)
         .visible(dropsEnabled::get)
         .build());
@@ -507,14 +593,14 @@ public class ESP extends Module {
 
     private final Setting<SettingColor> dropsOldColor = sgDrops.add(new ColorSetting.Builder()
         .name("drop-history-color")
-        .description("Color for earlier positions no longer in the nearest sample.")
+        .description("Color for earlier positions no longer in the sample.")
         .defaultValue(new SettingColor(176, 177, 187, 180))
         .visible(() -> dropsEnabled.get() && dropsHistory.get())
         .build());
 
     private final Setting<Boolean> dropsArrivalChat = sgDrops.add(new BoolSetting.Builder()
         .name("drop-sample-chat")
-        .description("Report items newly entering the nearest sample in client chat.")
+        .description("Report items newly entering the sample in client chat.")
         .defaultValue(false)
         .visible(dropsEnabled::get)
         .build());
@@ -655,9 +741,9 @@ public class ESP extends Module {
         .name("frame-sample-limit").description("Maximum nearest matching frames retained per scan.")
         .defaultValue(128).range(16, 256).sliderRange(16, 256).visible(framesEnabled::get).build());
 
-    private final Setting<DropOrder> framesOrder = sgFrames.add(new EnumSetting.Builder<DropOrder>()
+    private final Setting<FrameOrder> framesOrder = sgFrames.add(new EnumSetting.Builder<FrameOrder>()
         .name("frame-order").description("Order frames and summaries by distance, name, or count.")
-        .defaultValue(DropOrder.Nearest).visible(framesEnabled::get).build());
+        .defaultValue(FrameOrder.Nearest).visible(framesEnabled::get).build());
 
     private final Setting<Integer> framesPageSize = sgFrames.add(new IntSetting.Builder()
         .name("frame-page-size").description("Number of frame rows per page.")
@@ -1493,6 +1579,15 @@ public class ESP extends Module {
         .build()
     );
 
+    private final Setting<Boolean> serverMarkers = sgGeneral.add(new BoolSetting.Builder()
+        .name("server-markers")
+        .description("Draw waypoints explicitly sent by a compatible server, including their distance and direction.")
+        .defaultValue(false)
+        .onChanged(enabled -> { if (!enabled) ServerMarker.releaseEspMarker(); })
+        .build());
+
+    private final ServerMarkerEspOverlay serverMarkerOverlay = new ServerMarkerEspOverlay();
+
     private final Setting<Boolean> offscreenIndicators = sgGeneral.add(new BoolSetting.Builder()
         .name("offscreen-indicators")
         .description("Draws arrows toward selected entities outside the view in 2D mode.")
@@ -1577,6 +1672,16 @@ public class ESP extends Module {
         .name("2d-labels-avoid-hud")
         .description("Keeps entity labels out of visible chat and game notifications.")
         .defaultValue(true).visible(this::showsEntityLabels).build());
+
+    private final Setting<Boolean> groupOverlappingLabels = sgGeneral.add(new BoolSetting.Builder()
+        .name("group-overlapping-labels")
+        .description("Group overlapping player and matching drop labels on screen, with a count. World markers remain separate.")
+        .defaultValue(true).build());
+
+    private final Setting<Boolean> labelBackground = sgGeneral.add(new BoolSetting.Builder()
+        .name("label-background")
+        .description("Draw dark panels behind ESP labels instead of outlined text.")
+        .defaultValue(false).build());
 
     private final Setting<Boolean> playerSkeletons = sgGeneral.add(new BoolSetting.Builder()
         .name("player-skeletons")
@@ -1928,6 +2033,7 @@ public class ESP extends Module {
     private final List<EntityLabel> entityLabelCandidates = new ArrayList<>();
     private final WorldMarkerLabelLayout entityLabelLayout = new WorldMarkerLabelLayout();
     private final WorldMarkerLabel.CondensedBatch entityLabelBatch = new WorldMarkerLabel.CondensedBatch();
+    private boolean liveLabelHudReserved, liveLabelUtilityReserved;
     private final Vector3d entityLabelPos = new Vector3d();
     private final Color baseColor = new Color();
 
@@ -3516,6 +3622,7 @@ public class ESP extends Module {
     }
 
     private void clearEntityState() {
+        clearPlayerPacketReports();
         labelCrowd.clear();
         labelCrowdLevel = null;
         clearMotionReview();
@@ -3546,6 +3653,7 @@ public class ESP extends Module {
 
     @Override
     public void onDeactivate() {
+        ServerMarker.releaseEspMarker();
         clearEntityState();
         overlay.clear();
         entityLabelCandidates.clear();
@@ -3563,8 +3671,113 @@ public class ESP extends Module {
     @EventHandler
     private void onEntityAdded(EntityAddedEvent event) {
         if (event.entity != null && event.entity.level() == mc.level) {
+            if (wantsPlayerPacketUpdates()) playerPacketReports.forget(event.entity.getId());
             lastSeenEntities.remove(event.entity.getUUID());
             motionHistory.remove(event.entity.getUUID());
+            if (event.entity instanceof ItemEntity item && wantsDroppedItemUpdates()) {
+                if (dropLevel != null && dropLevel == mc.level && dropLevel.getEntity(item.getId()) == item) {
+                    loadedDrops.added(item);
+                }
+                requestDropRescan(item);
+            }
+        }
+    }
+
+    @EventHandler
+    private void onDropRemoved(EntityRemovedEvent event) {
+        if (event.entity instanceof ItemEntity item && item.level() == dropLevel) loadedDrops.removed(item);
+        requestDropRescan(event.entity);
+    }
+
+    @EventHandler
+    private void onDropData(ServerDroppedItemDataEvent event) { requestDropRescan(event.entity()); }
+
+    public boolean wantsDroppedItemUpdates() { return isActive() && dropsEnabled.get(); }
+
+    public boolean wantsDropSpawnReports() { return wantsDroppedItemUpdates() && dropsPacketReports.get(); }
+
+    public boolean wantsDropPickupReports() { return wantsDroppedItemUpdates() && dropsPickupReports.get(); }
+
+    public boolean wantsPlayerPacketReports() { return isActive() && playerPacketMarkers.get(); }
+    public boolean wantsPlayerPacketUpdates() { return wantsPlayerPacketReports() && !playerPacketReports.isEmpty(); }
+
+    private void clearPlayerPacketReports() {
+        playerPacketReports.clear();
+        playerPacketLevel = null;
+        playerPacketConnection = null;
+    }
+
+    private boolean syncPlayerPacketWorld() {
+        if (mc.level == null || mc.player == null || mc.getConnection() == null) {
+            clearPlayerPacketReports();
+            return false;
+        }
+        if (playerPacketLevel != mc.level || playerPacketConnection != mc.getConnection()) {
+            clearPlayerPacketReports();
+            playerPacketLevel = mc.level;
+            playerPacketConnection = mc.getConnection();
+        }
+        return true;
+    }
+
+    public void forgetPlayerPacketId(int id) {
+        if (wantsPlayerPacketReports() && syncPlayerPacketWorld()) playerPacketReports.forget(id);
+    }
+
+    public void observePlayerPacketSpawn(ClientboundAddEntityPacket packet) {
+        if (!wantsPlayerPacketReports() || packet == null || packet.getType() != EntityTypes.PLAYER || !syncPlayerPacketWorld()) return;
+        playerPacketReports.spawn(packet, mc.level.getEntity(packet.getId()) != null,
+            mc.player.getId(), mc.player.getUUID(), System.nanoTime() / 1_000_000L);
+    }
+
+    public void observePlayerPacketSync(ClientboundEntityPositionSyncPacket packet) {
+        if (wantsPlayerPacketUpdates() && syncPlayerPacketWorld()) {
+            playerPacketReports.sync(packet, mc.level.getEntity(packet.id()) != null, System.nanoTime() / 1_000_000L);
+        }
+    }
+
+    public void observePlayerPacketTeleport(ClientboundTeleportEntityPacket packet) {
+        if (wantsPlayerPacketUpdates() && syncPlayerPacketWorld()) {
+            playerPacketReports.teleport(packet, mc.level.getEntity(packet.id()) != null, System.nanoTime() / 1_000_000L);
+        }
+    }
+
+    public void observePlayerPacketRemove(ClientboundRemoveEntitiesPacket packet) {
+        if (wantsPlayerPacketUpdates() && syncPlayerPacketWorld()) playerPacketReports.remove(packet);
+    }
+
+    @EventHandler
+    private void onDropPickup(ServerDroppedItemPickupEvent event) {
+        var entity = event.item();
+        if (!wantsDropPickupReports() || mc.level == null || mc.player == null || entity == null || entity.level() != mc.level) return;
+        ItemStack stack = entity.getItem();
+        if (stack.isEmpty()) return;
+        var key = BuiltInRegistries.ITEM.getKey(stack.getItem());
+        if (key == null) return;
+        if (dropLevel != mc.level) {
+            clearDropFinder();
+            dropLevel = mc.level;
+        }
+        var report = new DropPickupReports.Report(entity.getUUID(), entity.getId(), stack.getItem(), key.toString(),
+            watchSafeText(stack.getHoverName().getString()), stack.getCount(), event.amount(),
+            entity.getX(), entity.getY(), entity.getZ(), dropTick);
+        if (dropPickupReports.observe(report)) dropPacketReports.forget(entity.getId(), entity.getUUID());
+    }
+
+    @EventHandler
+    private void onDropSpawn(ServerEntitySpawnEvent event) {
+        if (!wantsDropSpawnReports() || mc.level == null || mc.player == null) return;
+        if (dropLevel != mc.level) {
+            clearDropFinder();
+            dropLevel = mc.level;
+        }
+        dropPacketReports.observe(event.packet(), dropTick);
+    }
+
+    private void requestDropRescan(Entity entity) {
+        if (wantsDroppedItemUpdates() && entity instanceof net.minecraft.world.entity.item.ItemEntity && entity.level() == mc.level) {
+            dropDirty = true;
+            dropRenderCache.clear();
         }
     }
 
@@ -3586,6 +3799,9 @@ public class ESP extends Module {
 
     @EventHandler
     private void onTick(TickEvent.Post event) {
+        if (wantsPlayerPacketReports() && syncPlayerPacketWorld()) {
+            playerPacketReports.expire(System.nanoTime() / 1_000_000L, playerPacketSeconds.get() * 1_000L);
+        }
         if (!showsEntityLabels() || liveLabelDetail.get() != LabelDetail.Automatic) {
             labelCrowd.clear();
             labelCrowdLevel = null;
@@ -3950,7 +4166,7 @@ public class ESP extends Module {
         WorldMarkerHudSpace.reserve(watchMarkerLayout, event.graphics);
         reserveUtilityHud(watchMarkerLayout, event);
         WorldMarkerLabel.drawScreen(event.graphics, watchMarkerLabel,
-            HorizonMarker.describe("Watch point", Math.sqrt(distance), y - camera.y, 1), watchMarkerColor, watchMarkerLayout);
+            HorizonMarker.describe("Watch point", Math.sqrt(distance), y - camera.y, 1), watchMarkerColor, watchMarkerLayout, labelBackground.get());
     }
 
     private boolean watchEligible(Entity entity, WatchConfig config) {
@@ -4608,7 +4824,7 @@ public class ESP extends Module {
         double scale = mc.getWindow().calculateScale(1, false);
         int eligible = 0;
 
-        rosterLabelBatch.begin(event.graphics);
+        rosterLabelBatch.begin(event.graphics, false, false, labelBackground.get());
         for (RosterView view : views) {
             if (eligible >= rosterMarkerLimit.get()) break;
             RosterEntry entry = view.entry();
@@ -5092,7 +5308,7 @@ public class ESP extends Module {
         HotbarBounds hotbar = groupsEdges.get() ? hotbarBounds() : null;
         double scale = mc.getWindow().calculateScale(1, false);
 
-        groupLabelBatch.begin(event.graphics);
+        groupLabelBatch.begin(event.graphics, false, false, labelBackground.get());
         for (int i = 0; i < count; i++) {
             EntityGroup group = groups.get(i);
             double x = group.x(), y = group.maxY() + 0.4, z = group.z();
@@ -5122,9 +5338,11 @@ public class ESP extends Module {
     }
 
 
-    public enum DropOrder { Nearest, Name, Count }
+    public enum DropOrder { Nearest, Farthest, Name, Count, Balanced }
+    public enum FrameOrder { Nearest, Name, Count }
     public enum DropGroupMode { Item, ItemAndName }
     public enum DropOrigin { Player, Camera }
+    public enum DropSampling { Nearest, Balanced }
 
     record DropPoint(UUID uuid, int entityId, String itemId, String name, int count,
                      double x, double y, double z, double minX, double minY, double minZ,
@@ -5155,6 +5373,7 @@ public class ESP extends Module {
 
     static boolean matchesDropTerms(String name, String itemId, String[] terms) {
         if (name == null || itemId == null || terms == null) return false;
+        if (terms.length == 0) return true;
         String searchable = (name + " " + itemId).toLowerCase(Locale.ROOT);
         for (String term : terms) {
             if (term != null && !term.isEmpty() && !searchable.contains(term.toLowerCase(Locale.ROOT))) return false;
@@ -5209,7 +5428,7 @@ public class ESP extends Module {
 
     /**
      * Historical entries mean only that a prior observation is no longer in
-     * the nearest sample. An omitted entity can still be loaded or can merge.
+     * the sample. An omitted entity can still be loaded or can merge.
      */
     static final class DropHistory {
         private final LinkedHashMap<UUID, DropEarlier> previous = new LinkedHashMap<>();
@@ -5255,6 +5474,8 @@ public class ESP extends Module {
             return entry != null && earlier.get(entry.point().uuid()) == entry;
         }
 
+        boolean contains(UUID id) { return previous.containsKey(id) || earlier.containsKey(id); }
+
         void forget(UUID id) {
             earlier.remove(id);
         }
@@ -5270,10 +5491,15 @@ public class ESP extends Module {
     }
 
     record DropConfig(List<net.minecraft.world.item.Item> items, String search, int range, int minimumDistance, int height,
-                      int minimumCount, int sampleLimit, DropOrigin origin) {}
+                      int minimumCount, int sampleLimit, DropOrigin origin, DropSampling sampling) {
+        DropConfig(List<net.minecraft.world.item.Item> items, String search, int range, int minimumDistance, int height,
+                   int minimumCount, int sampleLimit, DropOrigin origin) {
+            this(items, search, range, minimumDistance, height, minimumCount, sampleLimit, origin, DropSampling.Nearest);
+        }
+    }
 
     record DropSnapshot(ClientLevel level, DropConfig config, List<DropPoint> points,
-                        int eligible, long tick, String[] terms) {
+                        int eligible, long eligibleItems, long tick, String[] terms) {
         boolean truncated() {
             return eligible > points.size();
         }
@@ -5296,37 +5522,100 @@ public class ESP extends Module {
         return live;
     }
 
-    private final PriorityQueue<DropPoint> dropCandidates = new PriorityQueue<>(DROP_NEAREST.reversed());
+    static final class DropSampler {
+        private final int nearLimit;
+        private final int farLimit;
+        private final PriorityQueue<DropPoint> near = new PriorityQueue<>(DROP_NEAREST.reversed());
+        private final PriorityQueue<DropPoint> far = new PriorityQueue<>(DROP_NEAREST);
+        private int eligible;
+        private long eligibleItems;
+
+        DropSampler(int limit, DropSampling sampling) {
+            if (limit < 1 || sampling == null) throw new IllegalArgumentException("Invalid drop sample");
+            nearLimit = sampling == DropSampling.Balanced ? (limit + 1) / 2 : limit;
+            farLimit = limit - nearLimit;
+        }
+
+        void countEligible(int count) {
+            if (count <= 0) return;
+            eligible++;
+            eligibleItems += count;
+        }
+
+        int eligible() { return eligible; }
+        long eligibleItems() { return eligibleItems; }
+
+        boolean accepts(double distance, UUID uuid) {
+            if (!Double.isFinite(distance) || distance < 0 || uuid == null) return false;
+            return near.size() < nearLimit || compare(distance, uuid, near.element()) < 0
+                || farLimit > 0 && (far.size() < farLimit || compare(distance, uuid, far.element()) > 0);
+        }
+
+        void offer(DropPoint point) {
+            if (point == null || !point.valid()) return;
+            if (near.size() < nearLimit || DROP_NEAREST.compare(point, near.element()) < 0) {
+                if (near.size() == nearLimit) near.remove();
+                near.add(point);
+            }
+            if (farLimit > 0 && (far.size() < farLimit || DROP_NEAREST.compare(point, far.element()) > 0)) {
+                if (far.size() == farLimit) far.remove();
+                far.add(point);
+            }
+        }
+
+        List<DropPoint> points() {
+            java.util.Map<UUID, DropPoint> unique = new LinkedHashMap<>();
+            for (DropPoint point : near) unique.put(point.uuid(), point);
+            for (DropPoint point : far) unique.put(point.uuid(), point);
+            List<DropPoint> points = new ArrayList<>(unique.values());
+            points.sort(DROP_NEAREST);
+            return points;
+        }
+
+        private static int compare(double distance, UUID id, DropPoint point) {
+            int result = Double.compare(distance, point.distanceSquared());
+            return result != 0 ? result : id.compareTo(point.uuid());
+        }
+    }
+    private final DroppedItemIndex<ItemEntity> loadedDrops = new DroppedItemIndex<>(ItemEntity.class, Entity::getId);
     private final DropHistory dropHistory = new DropHistory();
-    private final WorldMarkerLabelLayout dropLabelLayout = new WorldMarkerLabelLayout();
+    private final DropRenderCache dropRenderCache = new DropRenderCache();
+    private final DropPacketReports dropPacketReports = new DropPacketReports();
+    private final DropPickupReports dropPickupReports = new DropPickupReports();
     private final WorldMarkerLabel.CondensedBatch dropLabelBatch = new WorldMarkerLabel.CondensedBatch();
     private final Vector3d dropLabelPosition = new Vector3d();
     private final Vector3d dropProjection = new Vector3d();
     private final Vector2d dropEdgeAnchor = new Vector2d();
     private final Vector2d dropEdgeDirection = new Vector2d();
+    private final Color dropBeamFade = new Color();
     private record DropEdge(double x, double y, double dx, double dy, boolean earlier) {}
     private final List<DropEdge> dropEdgeHints = new ArrayList<>();
     private ClientLevel dropLevel;
     private DropSnapshot dropSnapshot;
     private long dropTick;
     private int dropTicksUntilSample;
+    private boolean dropDirty;
 
     private void clearDropFinder() {
-        dropCandidates.clear();
+        loadedDrops.clear();
         dropHistory.clear();
+        dropPacketReports.clear();
+        dropPickupReports.clear();
         dropArrivals.clear();
         dropAlertSent = false;
         dropLastAlertTick = 0;
         dropEdgeHints.clear();
+        dropRenderCache.clear();
         dropLevel = null;
         dropSnapshot = null;
         dropTick = 0;
         dropTicksUntilSample = 0;
+        dropDirty = false;
     }
 
     private DropConfig currentDropConfig() {
         return new DropConfig(List.copyOf(dropsItems.get()), dropsSearch.get(), dropsRange.get(), dropsMinimumDistance.get(),
-            dropsHeight.get(), dropsMinimumCount.get(), dropsSampleLimit.get(), dropsOrigin.get());
+            dropsHeight.get(), dropsMinimumCount.get(), dropsSampleLimit.get(), dropsOrigin.get(), dropsSampling.get());
     }
 
     static Vec3 dropOrigin(DropOrigin origin, Vec3 player, Vec3 camera) {
@@ -5359,49 +5648,55 @@ public class ESP extends Module {
         }
         if (!dropsHistory.get()) dropHistory.clear();
         else dropHistory.prune(dropTick, dropsHistoryLimit.get(), dropsHistorySeconds.get() * 20L);
-        if (--dropTicksUntilSample > 0) return;
+        if (!dropsPacketReports.get()) dropPacketReports.clear();
+        if (!dropsPickupReports.get()) dropPickupReports.clear();
+        long sinceSample = dropSnapshot == null ? Long.MAX_VALUE : dropTick - dropSnapshot.tick();
+        if (!dropSampleDue(--dropTicksUntilSample, dropDirty, sinceSample)) return;
+        dropDirty = false;
         dropTicksUntilSample = Math.max(1, dropsInterval.get());
         sampleDroppedItems(config);
     }
 
+    static boolean dropSampleDue(int ticksRemaining, boolean changed, long ticksSinceSample) {
+        return ticksRemaining <= 0 || changed && ticksSinceSample >= 2;
+    }
+
     private void sampleDroppedItems(DropConfig config) {
-        dropCandidates.clear();
         Vec3 origin = dropOrigin(config);
         String[] terms = searchTerms(config.search());
         java.util.Set<net.minecraft.world.item.Item> selected = new java.util.HashSet<>(config.items());
-        int limit = Math.clamp(config.sampleLimit(), 1, 256);
-        int eligible = 0;
-        for (Entity entity : dropLevel.entitiesForRendering()) {
-            if (!(entity instanceof net.minecraft.world.entity.item.ItemEntity itemEntity) || !isInspectable(entity)) continue;
+        int limit = Math.clamp(config.sampleLimit(), 1, 4096);
+        DropSampler sampler = new DropSampler(limit, config.sampling());
+        if (loadedDrops.reconciliationDue(dropTick)) loadedDrops.reconcile(dropTick, dropLevel.entitiesForRendering());
+        for (var cursor = loadedDrops.iterator(); cursor.hasNext(); ) {
+            ItemEntity itemEntity = cursor.next();
+            // A local discard can bypass ClientLevel.removeEntity; prune it before sampling.
+            if (!isInspectable(itemEntity)) {
+                cursor.remove();
+                continue;
+            }
             ItemStack stack = itemEntity.getItem();
             if (stack.isEmpty() || stack.getCount() < config.minimumCount()) continue;
             if (!selected.isEmpty() && !selected.contains(stack.getItem())) continue;
-            double distance = entity.distanceToSqr(origin);
-            double height = entity.getY() - origin.y;
+            double distance = itemEntity.distanceToSqr(origin);
+            double height = itemEntity.getY() - origin.y;
             if (!dropFinderInRange(distance, height, config.range(), config.minimumDistance(), config.height())) continue;
             var key = BuiltInRegistries.ITEM.getKey(stack.getItem());
             if (key == null) continue;
             String itemId = key.toString();
             String name = terms.length == 0 ? null : watchSafeText(stack.getHoverName().getString());
             if (name != null && !matchesDropTerms(name, itemId, terms)) continue;
-            eligible++;
-            if (dropCandidates.size() >= limit) {
-                DropPoint last = dropCandidates.element();
-                int cmp = Double.compare(distance, last.distanceSquared());
-                if (cmp > 0 || cmp == 0 && entity.getUUID().compareTo(last.uuid()) >= 0) continue;
-            }
+            sampler.countEligible(stack.getCount());
+            if (!sampler.accepts(distance, itemEntity.getUUID())) continue;
             if (name == null) name = watchSafeText(stack.getHoverName().getString());
             DropPoint point = observeDrop(itemEntity, stack, itemId, name, distance);
             if (!point.valid()) continue;
-            if (dropCandidates.size() >= limit) dropCandidates.remove();
-            dropCandidates.add(point);
+            sampler.offer(point);
         }
-        List<DropPoint> points = new ArrayList<>(dropCandidates);
-        points.sort(DROP_NEAREST);
-        dropCandidates.clear();
+        List<DropPoint> points = sampler.points();
         dropHistory.update(points, dropTick, dropsHistory.get(), dropsHistoryLimit.get(), dropsHistorySeconds.get() * 20L);
         notifyDropSampleArrivals(dropArrivals.observe(points));
-        dropSnapshot = new DropSnapshot(dropLevel, config, List.copyOf(points), eligible, dropTick, terms);
+        dropSnapshot = new DropSnapshot(dropLevel, config, List.copyOf(points), sampler.eligible(), sampler.eligibleItems(), dropTick, terms);
     }
 
     private static DropPoint observeDrop(net.minecraft.world.entity.item.ItemEntity entity, ItemStack stack,
@@ -5420,6 +5715,10 @@ public class ESP extends Module {
     }
 
     private net.minecraft.world.entity.item.ItemEntity resolveDrop(DropSnapshot snapshot, DropPoint point) {
+        return resolveDrop(snapshot, point, null);
+    }
+
+    private net.minecraft.world.entity.item.ItemEntity resolveDrop(DropSnapshot snapshot, DropPoint point, Vec3 origin) {
         if (snapshot == null || mc.player == null || snapshot.level() == null
             || snapshot.level() != mc.level || snapshot.level() != dropLevel || point == null) return null;
         ClientLevel level = snapshot.level();
@@ -5431,7 +5730,7 @@ public class ESP extends Module {
         var key = BuiltInRegistries.ITEM.getKey(stack.getItem());
         if (key == null) return null;
         String name = snapshot.terms().length == 0 ? "" : watchSafeText(stack.getHoverName().getString());
-        Vec3 origin = dropOrigin(snapshot.config());
+        if (origin == null) origin = dropOrigin(snapshot.config());
         return dropMatchesCurrent(point.itemId(), key.toString(), name, stack.getCount(),
             entity.distanceToSqr(origin), entity.getY() - origin.y, snapshot.config(), snapshot.terms()) ? item : null;
     }
@@ -5442,32 +5741,73 @@ public class ESP extends Module {
             .comparingDouble((DropPoint point) -> point.distanceSquared(origin.x, origin.y, origin.z))
             .thenComparing(DropPoint::uuid);
         points.sort(switch (dropsOrder.get()) {
-            case Nearest -> nearest;
+            case Nearest, Balanced -> nearest;
+            case Farthest -> Comparator.comparingDouble((DropPoint point) -> point.distanceSquared(origin.x, origin.y, origin.z))
+                .reversed().thenComparing(DropPoint::uuid);
             case Name -> Comparator.comparing(DropPoint::name, String.CASE_INSENSITIVE_ORDER).thenComparing(nearest);
             case Count -> Comparator.comparingInt(DropPoint::count).reversed().thenComparing(nearest);
         });
+        if (dropsOrder.get() == DropOrder.Balanced) interleaveDropDistances(points);
         return points;
     }
 
     record DropRenderEntry(net.minecraft.world.entity.item.ItemEntity entity, UUID uuid,
                            double distanceSquared, String name, int count) {}
 
+    /** Shares one live resolve and sort between the 3D markers and HUD labels of a render frame. */
+    static final class DropRenderCache {
+        private long frame;
+        private DropSnapshot snapshot;
+        private Vec3 origin;
+        private DropOrder order;
+        private List<DropRenderEntry> entries = List.of();
+
+        List<DropRenderEntry> get(long frame, DropSnapshot snapshot, Vec3 origin, DropOrder order,
+                                  Supplier<List<DropRenderEntry>> prepare) {
+            if (this.frame != frame || this.snapshot != snapshot || !origin.equals(this.origin) || this.order != order) {
+                entries = prepare.get();
+                this.frame = frame;
+                this.snapshot = snapshot;
+                this.origin = origin;
+                this.order = order;
+            }
+            return entries;
+        }
+
+        void clear() {
+            snapshot = null;
+            entries = List.of();
+        }
+    }
+
     static void orderDropRenderEntries(List<DropRenderEntry> entries, DropOrder order) {
         Comparator<DropRenderEntry> nearest = Comparator.comparingDouble(DropRenderEntry::distanceSquared)
             .thenComparing(DropRenderEntry::uuid);
         entries.sort(switch (order) {
-            case Nearest -> nearest;
+            case Nearest, Balanced -> nearest;
+            case Farthest -> Comparator.comparingDouble(DropRenderEntry::distanceSquared).reversed().thenComparing(DropRenderEntry::uuid);
             case Name -> Comparator.comparing(DropRenderEntry::name, String.CASE_INSENSITIVE_ORDER).thenComparing(nearest);
             case Count -> Comparator.comparingInt(DropRenderEntry::count).reversed().thenComparing(nearest);
         });
+        if (order == DropOrder.Balanced) interleaveDropDistances(entries);
+    }
+
+    static <T> void interleaveDropDistances(List<T> points) {
+        List<T> sorted = new ArrayList<>(points);
+        int near = 0, far = sorted.size() - 1;
+        for (int i = 0; i < points.size(); i++) points.set(i, sorted.get((i & 1) == 0 ? near++ : far--));
     }
 
     /** Refresh only the bounded sample, so marker priority follows current positions and stacks. */
     private List<DropRenderEntry> liveDropRenderEntries(DropSnapshot snapshot, Vec3 origin) {
         DropOrder order = dropsOrder.get();
+        return dropRenderCache.get(Utils.renderFrameId, snapshot, origin, order, () -> collectDropRenderEntries(snapshot, origin, order));
+    }
+
+    private List<DropRenderEntry> collectDropRenderEntries(DropSnapshot snapshot, Vec3 origin, DropOrder order) {
         List<DropRenderEntry> entries = new ArrayList<>(snapshot.points().size());
         for (DropPoint point : snapshot.points()) {
-            var entity = resolveDrop(snapshot, point);
+            var entity = resolveDrop(snapshot, point, origin);
             if (entity == null) continue;
             ItemStack stack = entity.getItem();
             String name = order == DropOrder.Name ? watchSafeText(stack.getHoverName().getString()) : "";
@@ -5485,10 +5825,14 @@ public class ESP extends Module {
             .thenComparing(group -> group.key().itemId())
             .thenComparing(group -> group.key().displayName());
         groups.sort(switch (dropsOrder.get()) {
-            case Nearest -> nearest;
+            case Nearest, Balanced -> nearest;
+            case Farthest -> Comparator.comparingDouble((DropGroup group) -> group.stacks().stream()
+                .mapToDouble(point -> point.distanceSquared(origin.x, origin.y, origin.z)).min().orElse(Double.POSITIVE_INFINITY))
+                .reversed().thenComparing(group -> group.key().itemId()).thenComparing(group -> group.key().displayName());
             case Name -> Comparator.comparing(DropGroup::displayName, String.CASE_INSENSITIVE_ORDER).thenComparing(nearest);
             case Count -> Comparator.comparingLong(DropGroup::count).reversed().thenComparing(nearest);
         });
+        if (dropsOrder.get() == DropOrder.Balanced) interleaveDropDistances(groups);
         return groups;
     }
 
@@ -5496,8 +5840,12 @@ public class ESP extends Module {
         return count + (count == 1 ? " item" : " items") + " · " + stacks + (stacks == 1 ? " stack" : " stacks");
     }
 
+    static String dropLabelText(String name, int count) {
+        return "×" + count + " " + name;
+    }
+
     /**
-     * Sample arrivals indicate changes to the nearest bounded set. They do not
+     * Sample arrivals indicate changes to the bounded set. They do not
      * assert that an item spawned, because entering range has the same effect.
      */
     static final class DropArrivals {
@@ -5569,6 +5917,12 @@ public class ESP extends Module {
             fillDroppedItemsBrowser(theme, table, menu);
         };
         controls.add(theme.button("Refresh drops")).widget().action = () -> fillDroppedItemsBrowser(theme, table, menu);
+        controls.add(theme.button("All distances / heights")).widget().action = () -> {
+            dropsRange.set(0);
+            dropsMinimumDistance.set(0);
+            dropsHeight.set(0);
+            fillDroppedItemsBrowser(theme, table, menu);
+        };
         controls.add(theme.button("Clear earlier")).widget().action = () -> {
             dropHistory.clearEarlier();
             menu.page = 0;
@@ -5605,7 +5959,9 @@ public class ESP extends Module {
         menu.page = Math.clamp(menu.page, 0, pages - 1);
         table.add(theme.label(menu.mode + " · " + total + " rows · page " + (menu.page + 1) + "/" + pages));
         table.row();
-        table.add(theme.label(snapshot.points().size() + "/" + snapshot.eligible() + " matching drops sampled"
+        table.add(theme.label("Last scan: " + dropCountText(snapshot.eligibleItems(), snapshot.eligible())));
+        table.row();
+        table.add(theme.label(snapshot.points().size() + "/" + snapshot.eligible() + " matching stacks sampled"
             + " · " + rosterAge(Math.max(0, dropTick - snapshot.tick())) + " ago"));
         table.row();
         if (menu.mode != DropViewMode.Earlier) {
@@ -5614,7 +5970,7 @@ public class ESP extends Module {
             table.row();
         }
         if (snapshot.truncated()) {
-            table.add(theme.label("Sample limit reached; counts and results are incomplete."));
+            table.add(theme.label("Sample limit reached; item rows and grouped totals are incomplete."));
             table.row();
         }
         if (menu.mode == DropViewMode.Earlier) {
@@ -5809,9 +6165,10 @@ public class ESP extends Module {
 
     private void drawDroppedItemBoxes(Render3DEvent event) {
         DropSnapshot snapshot = dropSnapshot;
-        if (!dropsBoxes.get() || !dropSnapshotCurrent(snapshot)) return;
+        if ((!dropsBoxes.get() && !dropsBeams.get()) || !dropSnapshotCurrent(snapshot)) return;
         Color color = dropsColor.get();
         if (color.a == 0) return;
+        dropBeamFade.set(color).a(0);
         List<DropRenderEntry> entries = liveDropRenderEntries(snapshot, dropOrigin(snapshot.config()));
         int drawn = 0;
         for (DropRenderEntry entry : entries) {
@@ -5821,39 +6178,75 @@ public class ESP extends Module {
             double dy = Mth.lerp(event.tickDelta, entity.yOld, entity.getY()) - entity.getY();
             double dz = Mth.lerp(event.tickDelta, entity.zOld, entity.getZ()) - entity.getZ();
             AABB box = entity.getBoundingBox().inflate(0.08);
-            event.renderer.box(box.minX + dx, box.minY + dy, box.minZ + dz,
+            if (dropsBoxes.get()) event.renderer.box(box.minX + dx, box.minY + dy, box.minZ + dz,
                 box.maxX + dx, box.maxY + dy, box.maxZ + dz, color, color, ShapeMode.Lines, 0);
+            if (dropsBeams.get()) {
+                double x = entity.getX() + dx, y = box.maxY + dy, z = entity.getZ() + dz;
+                double top = Math.min(y + dropsBeamHeight.get(), mc.level.getMaxY() + 1.0);
+                if (top > y) event.renderer.line(x, y, z, x, top, z, color, dropBeamFade);
+            }
             drawn++;
         }
     }
 
-    @EventHandler
     private void onDroppedItemLabels(Render2DEvent event) {
         DropSnapshot snapshot = dropSnapshot;
         if (!dropsLabels.get() || !showUtilityHud() || !dropSnapshotCurrent(snapshot)) return;
         dropEdgeHints.clear();
-        dropLabelLayout.clear();
-        WorldMarkerHudSpace.reserve(dropLabelLayout, event.graphics);
-        reserveUtilityHud(dropLabelLayout, event);
+        if (!liveLabelHudReserved) WorldMarkerHudSpace.reserve(entityLabelLayout, event.graphics);
+        if (!liveLabelUtilityReserved) reserveUtilityHud(entityLabelLayout, event);
         Vec3 origin = dropOrigin(snapshot.config());
         List<DropRenderEntry> entries = liveDropRenderEntries(snapshot, origin);
         HotbarBounds hotbar = dropsEdges.get() ? hotbarBounds() : null;
         double scale = mc.getWindow().calculateScale(1, false);
         int limit = dropsDisplayLimit.get();
         boolean prioritize = dropsPrioritizeOnScreen.get() && dropsEdges.get();
-        dropLabelBatch.begin(event.graphics);
+        dropLabelBatch.begin(event.graphics, false, groupOverlappingLabels.get(), labelBackground.get());
         int drawn = drawLiveDropLabels(entries, event.tickDelta, scale, hotbar, limit,
             prioritize ? DropLabelPass.OnScreen : DropLabelPass.All);
         if (prioritize && drawn < limit) {
             drawn += drawLiveDropLabels(entries, event.tickDelta, scale, hotbar, limit - drawn, DropLabelPass.Edge);
         }
+        List<DropPickupReports.Report> pickups = dropsPickupReports.get() ? dropPickupReports.recent(dropTick) : List.of();
+        Set<UUID> visiblePickups = new java.util.HashSet<>();
+        if (!pickups.isEmpty()) {
+            int reported = 0;
+            for (var report : pickups) {
+                if (reported >= 8) break;
+                double dx = report.x() - origin.x, dy = report.y() - origin.y, dz = report.z() - origin.z;
+                if (!dropPickupReportMatches(report, snapshot.config(), snapshot.terms(), dx * dx + dy * dy + dz * dz, dy)) continue;
+                String compact = "Picked up ×" + report.amount();
+                String label = compact + " " + report.name() + " · " + rosterAge(Math.max(0, dropTick - report.tick())) + " ago";
+                if (addDropLabel(report.x(), report.y() + 0.45, report.z(), label, compact, true,
+                    scale, hotbar, DropLabelPass.All)) {
+                    visiblePickups.add(report.uuid());
+                    reported++;
+                }
+            }
+        }
         if (dropsHistory.get()) {
             for (DropEarlier earlier : dropHistory.recent()) {
                 if (drawn >= limit) break;
                 DropPoint point = earlier.point();
-                String compact = "Earlier · " + point.name() + " × " + point.count();
-                String label = compact + " · " + rosterAge(Math.max(0, dropTick - earlier.observedTick())) + " ago";
+                if (visiblePickups.contains(point.uuid())) continue;
+                String compact = "Earlier · ×" + point.count();
+                String label = "Earlier · " + dropLabelText(point.name(), point.count())
+                    + " · " + rosterAge(Math.max(0, dropTick - earlier.observedTick())) + " ago";
                 if (addDropLabel(point.x(), point.maxY() + 0.2, point.z(), label, compact, true, scale, hotbar, DropLabelPass.All)) drawn++;
+            }
+        }
+        if (dropsPacketReports.get()) {
+            int reported = 0;
+            for (var report : dropPacketReports.recent(dropTick)) {
+                if (reported >= 8) break;
+                Entity current = mc.level.getEntity(report.id());
+                double dx = report.x() - origin.x, dy = report.y() - origin.y, dz = report.z() - origin.z;
+                if (!dropPacketReportMatches(snapshot.config(), snapshot.terms(), current != null,
+                    dropHistory.contains(report.uuid()) || visiblePickups.contains(report.uuid()),
+                    dx * dx + dy * dy + dz * dz, dy)) continue;
+                String label = "Earlier packet drop · count unknown · " + rosterAge(Math.max(0, dropTick - report.tick())) + " ago";
+                if (addDropLabel(report.x(), report.y() + 0.45, report.z(), label, "Earlier drop · ?", true,
+                    scale, hotbar, DropLabelPass.All)) reported++;
             }
         }
         dropLabelBatch.end(event.graphics, true);
@@ -5874,6 +6267,22 @@ public class ESP extends Module {
         }
     }
 
+    static boolean dropPacketReportMatches(DropConfig config, String[] terms, boolean tracked, boolean remembered,
+                                           double distanceSquared, double height) {
+        return config != null && config.items().isEmpty() && config.minimumCount() <= 1 && terms != null && terms.length == 0
+            && !tracked && !remembered
+            && dropFinderInRange(distanceSquared, height, config.range(), config.minimumDistance(), config.height());
+    }
+
+    static boolean dropPickupReportMatches(DropPickupReports.Report report, DropConfig config, String[] terms,
+                                           double distanceSquared, double height) {
+        return report != null && config != null && terms != null
+            && (config.items().isEmpty() || config.items().contains(report.item()))
+            && report.stackCount() >= config.minimumCount()
+            && matchesDropTerms(report.name(), report.itemId(), terms)
+            && dropFinderInRange(distanceSquared, height, config.range(), config.minimumDistance(), config.height());
+    }
+
     private int drawLiveDropLabels(List<DropRenderEntry> entries, float tickDelta, double scale,
                                    HotbarBounds hotbar, int limit, DropLabelPass pass) {
         int drawn = 0;
@@ -5885,16 +6294,16 @@ public class ESP extends Module {
             double z = Mth.lerp(tickDelta, entity.zOld, entity.getZ());
             if (!projectDropLabel(x, y, z, scale, hotbar, pass)) continue;
             ItemStack stack = entity.getItem();
-            String compact = watchSafeText(stack.getHoverName().getString()) + " × " + stack.getCount();
+            String compact = dropLabelText(watchSafeText(stack.getHoverName().getString()), stack.getCount());
             String label = compact + " · " + distanceText(entry.distanceSquared());
-            if (queueDropLabel(label, compact, false)) drawn++;
+            if (queueDropLabel(label, compact, false, stack.getHoverName().getString())) drawn++;
         }
         return drawn;
     }
 
     private boolean addDropLabel(double x, double y, double z, String label, String compact, boolean earlier,
                                  double scale, HotbarBounds hotbar, DropLabelPass pass) {
-        return projectDropLabel(x, y, z, scale, hotbar, pass) && queueDropLabel(label, compact, earlier);
+        return projectDropLabel(x, y, z, scale, hotbar, pass) && queueDropLabel(label, compact, earlier, null);
     }
 
     private boolean dropLabelAtEdge;
@@ -5912,14 +6321,14 @@ public class ESP extends Module {
         return true;
     }
 
-    private boolean queueDropLabel(String label, String compact, boolean earlier) {
+    private boolean queueDropLabel(String label, String compact, boolean earlier, String groupName) {
         if (dropLabelAtEdge) {
             dropEdgeHints.add(new DropEdge(dropEdgeAnchor.x, dropEdgeAnchor.y,
                 dropEdgeDirection.x, dropEdgeDirection.y, earlier));
         }
         int previousLabels = dropLabelBatch.size();
-        dropLabelBatch.add(dropLabelPosition, label, compact, earlier ? dropsOldColor.get() : dropsColor.get(),
-            dropLabelLayout, dropLabelAtEdge);
+        dropLabelBatch.addGrouped(dropLabelPosition, label, compact, earlier ? dropsOldColor.get() : dropsColor.get(),
+            entityLabelLayout, dropLabelAtEdge, dropsLabelScale.get(), groupName == null ? null : "live drop:" + groupName, true);
         return dropLabelAtEdge || dropLabelBatch.size() > previousLabels;
     }
 
@@ -6371,7 +6780,7 @@ public class ESP extends Module {
         WorldMarkerHudSpace.reserve(activityLabelLayout, event.graphics);
         reserveUtilityHud(activityLabelLayout, event);
         int count = 0;
-        activityLabelBatch.begin(event.graphics);
+        activityLabelBatch.begin(event.graphics, false, false, labelBackground.get());
         java.util.Set<UUID> marked = new java.util.HashSet<>();
         for (ActivityEvent observation : activityJournal.recent()) {
             if (count >= activityMarkerLimit.get()) break;
@@ -6866,7 +7275,7 @@ public class ESP extends Module {
         HotbarBounds hotbar = framesEdges.get() ? hotbarBounds() : null;
         double scale = mc.getWindow().calculateScale(1, false);
         int drawn = 0;
-        frameLabelBatch.begin(event.graphics);
+        frameLabelBatch.begin(event.graphics, false, false, labelBackground.get());
         for (FramePoint point : points) {
             if (drawn >= framesDisplayLimit.get()) break;
             var frame = resolveFrame(snapshot.level(), point);
@@ -7842,7 +8251,7 @@ public class ESP extends Module {
         HotbarBounds hotbar = projectileEdges.get() ? hotbarBounds() : null;
         double scale = mc.getWindow().calculateScale(1, false);
         int drawn = 0;
-        projectileLabelBatch.begin(event.graphics);
+        projectileLabelBatch.begin(event.graphics, false, false, labelBackground.get());
         for (ProjectilePoint point : orderedProjectiles(snapshot.points(), mc.player.position())) {
             if (drawn >= projectileDisplayLimit.get()) break;
             Entity entity = resolveProjectile(snapshot.level(), point);
@@ -8395,7 +8804,7 @@ public class ESP extends Module {
         HotbarBounds hotbar = gearEdges.get() ? hotbarBounds() : null;
         double scale = mc.getWindow().calculateScale(1, false);
         int drawn = 0;
-        gearLabelBatch.begin(event.graphics);
+        gearLabelBatch.begin(event.graphics, false, false, labelBackground.get());
         for (GearPoint point : orderedGear(snapshot.points(), mc.player.position())) {
             if (drawn >= gearDisplayLimit.get()) break;
             LivingEntity entity = resolveGearOwner(snapshot.level(), point);
@@ -9139,7 +9548,7 @@ public class ESP extends Module {
         HotbarBounds hotbar = effectsCatalogEdges.get() ? hotbarBounds() : null;
         double scale = mc.getWindow().calculateScale(1, false);
         int drawn = 0;
-        effectLabelBatch.begin(event.graphics);
+        effectLabelBatch.begin(event.graphics, false, false, labelBackground.get());
         for (EffectSubject subject : orderedEffectSubjects(snapshot.matchingSubjects(), mc.player.position())) {
             if (drawn >= effectsCatalogDisplay.get()) break;
             LivingEntity entity = resolveEffectSubject(snapshot.level(), subject);
@@ -9661,7 +10070,7 @@ public class ESP extends Module {
         WorldMarkerHudSpace.reserve(linkLabelLayout, event.graphics);
         reserveUtilityHud(linkLabelLayout, event);
         int drawn = 0;
-        linkLabelBatch.begin(event.graphics);
+        linkLabelBatch.begin(event.graphics, false, false, labelBackground.get());
         for (LinkPoint point : orderedRelationships(snapshot.links(), mc.player.position())) {
             if (drawn >= linkDisplayLimit.get()) break;
             if (!relationshipStillPresent(snapshot, point)) continue;
@@ -9938,6 +10347,26 @@ public class ESP extends Module {
     private static final int PANEL_WARNING = 0xFFFFC482;
     private static final int FOCUS_STATUS_HEIGHT = 20;
 
+    boolean wantsServerMarkers() {
+        return isActive() && serverMarkers.get();
+    }
+
+    ServerMarkerPayload.@Nullable Marker currentServerMarker() {
+        if (!wantsServerMarkers()) return null;
+        var module = Modules.get().get(ServerMarker.class);
+        return module == null ? null : module.currentMarker();
+    }
+
+    @EventHandler
+    private void drawServerMarkerHud(Render2DEvent event) {
+        if (!showUtilityHud()) return;
+        var marker = currentServerMarker();
+        if (marker == null) return;
+        HotbarBounds hotbar = hotbarBounds();
+        serverMarkerOverlay.drawHud(event, marker, mc.player.position(), hotbar == null ? null : hotbar::move,
+            layout -> reserveUtilityHud(layout, event), labelBackground.get());
+    }
+
     private boolean showUtilityHud() {
         return mc.level != null && mc.player != null && !mc.gui.hud.isHidden();
     }
@@ -10042,6 +10471,27 @@ public class ESP extends Module {
         drawHudText(event, coverage, x, panel.y() + 24, width, PANEL_MUTED);
     }
 
+    private HudPanel dropCountPanel(Render2DEvent event, HudPanel... existing) {
+        if (!dropsCountPanel.get() || !dropSnapshotCurrent(dropSnapshot) || !showUtilityHud()) return null;
+        int width = Math.min(206, event.screenWidth - 2 * PANEL_MARGIN);
+        if (width < 84) return null;
+        int y = PANEL_MARGIN;
+        for (HudPanel panel : existing) if (panel != null) y = Math.max(y, panel.bottom() + PANEL_MARGIN);
+        return y + 38 <= event.screenHeight - 42
+            ? new HudPanel((event.screenWidth - width) / 2, y, width, 38) : null;
+    }
+
+    private void drawDropCountPanel(Render2DEvent event, HudPanel panel) {
+        DropSnapshot snapshot = dropSnapshot;
+        int accent = withAlpha(dropsColor.get(), 255);
+        drawPanel(event, panel, accent);
+        int x = panel.x() + 6, width = panel.width() - 12;
+        drawHudText(event, "DROPS · LAST SCAN", x, panel.y() + 4, width, accent);
+        drawHudText(event, dropCountText(snapshot.eligibleItems(), snapshot.eligible()), x, panel.y() + 14, width, PANEL_FG);
+        drawHudText(event, snapshot.points().size() + "/" + snapshot.eligible() + " stacks sampled · "
+            + rosterAge(Math.max(0, dropTick - snapshot.tick())) + " ago", x, panel.y() + 24, width, PANEL_MUTED);
+    }
+
     private void reserveUtilityHud(WorldMarkerLabelLayout layout, Render2DEvent event) {
         if (!showUtilityHud()) return;
         HudPanel radarPanel = radarPanel(event);
@@ -10060,6 +10510,8 @@ public class ESP extends Module {
         if (auraPanel != null) auraPanel.reserve(layout, scale);
         HudPanel forecastPanel = forecastPanel(event, radarPanel, focusedPanel, watchPanel, activityPanel, reviewPanel, auraPanel);
         if (forecastPanel != null) forecastPanel.reserve(layout, scale);
+        HudPanel dropPanel = dropCountPanel(event, radarPanel, focusedPanel, watchPanel, activityPanel, reviewPanel, auraPanel, forecastPanel);
+        if (dropPanel != null) dropPanel.reserve(layout, scale);
     }
 
     @EventHandler
@@ -10080,6 +10532,8 @@ public class ESP extends Module {
         if (auraPanel != null) drawAuraPanel(event, auraPanel);
         HudPanel forecastPanel = forecastPanel(event, radarPanel, focusedPanel, watchPanel, activityPanel, reviewPanel, auraPanel);
         if (forecastPanel != null) drawForecastPanel(event, forecastPanel);
+        HudPanel dropPanel = dropCountPanel(event, radarPanel, focusedPanel, watchPanel, activityPanel, reviewPanel, auraPanel, forecastPanel);
+        if (dropPanel != null) drawDropCountPanel(event, dropPanel);
         if (!showFocus) return;
         if (focusMarker.get()) drawFocusMarker(event, target);
         if (focusedPanel != null) drawFocusCard(event, focusedPanel, target);
@@ -10624,6 +11078,9 @@ public class ESP extends Module {
 
     @EventHandler
     private void onRender3D(Render3DEvent event) {
+        var marker = currentServerMarker();
+        if (marker != null && showUtilityHud()) serverMarkerOverlay.drawWorld(event, marker);
+        drawPlayerPacketMarkers(event);
         Mode currentMode = mode.get();
         drawEntityGroupBoxes(event);
         drawDroppedItemBoxes(event);
@@ -10668,6 +11125,29 @@ public class ESP extends Module {
             if (currentMode == Mode._2D || (target != entity && shouldSkip(entity))) continue;
             if (target == entity || currentMode == Mode.Box || currentMode == Mode.Wireframe) drawBoundingBox(event, entity);
             count++;
+        }
+    }
+
+    private boolean currentPlayerPacketReport(ESPPlayerPacketReports.Report report, long now) {
+        if (!wantsPlayerPacketReports() || mc.level == null || mc.player == null || playerPacketLevel != mc.level
+            || playerPacketConnection != mc.getConnection() || !entities.get().contains(EntityTypes.PLAYER)
+            || !playerPacketReports.contains(report) || mc.level.getEntity(report.id()) != null) return false;
+        long elapsed = now - report.time();
+        return elapsed >= 0 && elapsed < playerPacketSeconds.get() * 1_000L;
+    }
+
+    private void drawPlayerPacketMarkers(Render3DEvent event) {
+        if (!wantsPlayerPacketUpdates() || mc.level == null || mc.player == null || playerPacketColor.get().a == 0) return;
+        int drawn = 0;
+        long now = System.nanoTime() / 1_000_000L;
+        for (var report : playerPacketReports.newestFirst()) {
+            if (!currentPlayerPacketReport(report, now)) continue;
+            Vec3 pos = report.pos();
+            var color = playerPacketColor.get();
+            event.renderer.line(pos.x - 0.35, pos.y + 0.1, pos.z, pos.x + 0.35, pos.y + 0.1, pos.z, color);
+            event.renderer.line(pos.x, pos.y + 0.1, pos.z - 0.35, pos.x, pos.y + 0.1, pos.z + 0.35, color);
+            event.renderer.line(pos.x, pos.y + 0.1, pos.z, pos.x, pos.y + 1.7, pos.z, color);
+            if (++drawn >= playerPacketLimit.get()) break;
         }
     }
 
@@ -10740,7 +11220,7 @@ public class ESP extends Module {
         int limit = historicalMarkerLimit(), drawn = 0;
         Color color = lastSeenColor.get();
 
-        lastSeenLabelBatch.begin(event.graphics);
+        lastSeenLabelBatch.begin(event.graphics, false, groupOverlappingLabels.get(), labelBackground.get());
         for (LastSeen entry : lastSeenEntities.reversed().values()) {
             if (!entities.get().contains(entry.type())) continue;
             AABB box = entry.box();
@@ -10755,7 +11235,8 @@ public class ESP extends Module {
             } else {
                 lastSeenLabelPos.set((box.minX + box.maxX) / 2, box.maxY + 0.25, (box.minZ + box.maxZ) / 2);
             }
-            lastSeenLabelBatch.add(lastSeenLabelPos, lastSeenLabel(entry, now, camera), color, lastSeenLabelLayout, edge);
+            lastSeenLabelBatch.addGrouped(lastSeenLabelPos, lastSeenLabel(entry, now, camera), null, color, lastSeenLabelLayout,
+                edge, 1, entry.type() == EntityTypes.PLAYER ? "last-seen player" : null);
             if (++drawn == limit) break;
         }
         lastSeenLabelBatch.end(event.graphics);
@@ -10843,6 +11324,33 @@ public class ESP extends Module {
 
     @EventHandler
     private void onRender2D(Render2DEvent event) {
+        // Use one layout for entity and drop labels so they cannot cover one another.
+        entityLabelLayout.clear();
+        liveLabelHudReserved = liveLabelUtilityReserved = false;
+        drawEntityOverlay(event);
+        onShaderLabels(event);
+        onDroppedItemLabels(event);
+        drawPlayerPacketLabels(event);
+    }
+
+    private void drawPlayerPacketLabels(Render2DEvent event) {
+        if (!wantsPlayerPacketUpdates() || mc.level == null || mc.player == null || playerPacketColor.get().a == 0) return;
+        if (!liveLabelHudReserved) WorldMarkerHudSpace.reserve(entityLabelLayout, event.graphics);
+        if (!liveLabelUtilityReserved) reserveUtilityHud(entityLabelLayout, event);
+        int drawn = 0;
+        long now = System.nanoTime() / 1_000_000L;
+        for (var report : playerPacketReports.newestFirst()) {
+            if (!currentPlayerPacketReport(report, now)) continue;
+            Vec3 pos = report.pos();
+            playerPacketLabel.set(pos.x, pos.y + 1.9, pos.z);
+            String text = "Player packet #" + report.id() + " · unverified " + report.source().label + " · "
+                + (now - report.time()) / 1_000 + "s ago";
+            WorldMarkerLabel.draw(event.graphics, playerPacketLabel, text, playerPacketColor.get(), entityLabelLayout, labelBackground.get());
+            if (++drawn >= playerPacketLimit.get()) break;
+        }
+    }
+
+    private void drawEntityOverlay(Render2DEvent event) {
         if (mode.get() != Mode._2D || mc.level == null) return;
 
         overlay.reset();
@@ -10901,7 +11409,6 @@ public class ESP extends Module {
         if (labels != null) drawEntityLabels(event, labels, false);
     }
 
-    @EventHandler
     private void onShaderLabels(Render2DEvent event) {
         if ((mode.get() != Mode.Shader && mode.get() != Mode.Glow) || !shaderEntityLabels.get()
             || mc.level == null || mc.player == null) return;
@@ -10962,10 +11469,13 @@ public class ESP extends Module {
         }
         if (entityLabelCandidates.isEmpty()) return;
         entityLabelCandidates.sort(ENTITY_LABEL_ORDER);
-        entityLabelLayout.clear();
-        if (avoidHudLabels.get()) WorldMarkerHudSpace.reserve(entityLabelLayout, event.graphics);
+        if (avoidHudLabels.get()) {
+            WorldMarkerHudSpace.reserve(entityLabelLayout, event.graphics);
+            liveLabelHudReserved = true;
+        }
         reserveUtilityHud(entityLabelLayout, event);
-        entityLabelBatch.begin(event.graphics);
+        liveLabelUtilityReserved = true;
+        entityLabelBatch.begin(event.graphics, false, groupOverlappingLabels.get(), labelBackground.get());
         int limit = labelRenderLimit.get();
         boolean extraEquipment = showHeldItem && shaderEquipmentDetails.get();
         boolean showHealth = !showHeldItem || shaderLabelHealth.get();
@@ -10998,7 +11508,8 @@ public class ESP extends Module {
                 if (compact != null) compact += height;
             }
             entityLabelPos.set(label.x(), label.y(), label.z());
-            entityLabelBatch.add(entityLabelPos, text, compact, label.color(), entityLabelLayout, label.screenSpace());
+            entityLabelBatch.addGrouped(entityLabelPos, text, compact, label.color(), entityLabelLayout, label.screenSpace(), 1,
+                entity instanceof Player ? "live player:" + label.color().getPacked() : null);
         }
         entityLabelBatch.end(event.graphics, showHeldItem);
     }

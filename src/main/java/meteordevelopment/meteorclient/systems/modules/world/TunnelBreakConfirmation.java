@@ -8,11 +8,12 @@ import net.minecraft.core.BlockPos;
 
 /** Waits for an actual server block update after a locally predicted break. */
 final class TunnelBreakConfirmation {
+    private static final int RESTORED_GRACE_TICKS = 20;
     enum Result { Mining, Waiting, Confirmed, Rejected, Restored, TimedOut }
     private int timeout;
     private BlockPos target;
     private boolean predictedAir, serverAir, serverSolid, rejected;
-    private int waitTicks;
+    private int waitTicks, restoredTicks;
 
     TunnelBreakConfirmation(int timeout) { this.timeout = timeout; }
 
@@ -46,12 +47,17 @@ final class TunnelBreakConfirmation {
             if (serverSolid) return Result.Rejected;
             return localAir ? Result.TimedOut : Result.Restored;
         }
+        // A predicted break that has visibly returned can be safely retried after a
+        // short grace period. Never walk through it without a matching server update.
+        if (!localAir && !serverAir) {
+            if (++restoredTicks >= RESTORED_GRACE_TICKS) return Result.Restored;
+        } else restoredTicks = 0;
         return Result.Waiting;
     }
 
     void clear() {
         target = null;
         predictedAir = serverAir = serverSolid = rejected = false;
-        waitTicks = 0;
+        waitTicks = restoredTicks = 0;
     }
 }
