@@ -48,6 +48,11 @@ public final class AutoRtpItemSearchTest {
         survey.reset(1);
         check(survey.tick().sample(), "reset must sample immediately");
         check(!survey.tick().waiting(), "one-tick survey did not finish");
+        survey.reset(45);
+        check(survey.tick().sample(), "a new survey samples immediately");
+        survey.requestSample();
+        check(!survey.tick().sample(), "item update bursts cannot force scans on consecutive ticks");
+        check(survey.tick().sample(), "a received item change triggers an early sample");
     }
 
     private static void check(boolean result, String message) {

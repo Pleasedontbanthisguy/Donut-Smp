@@ -25,7 +25,6 @@ import meteordevelopment.meteorclient.systems.Systems;
 import meteordevelopment.meteorclient.systems.config.Config;
 import meteordevelopment.meteorclient.systems.modules.combat.*;
 import meteordevelopment.meteorclient.systems.modules.misc.*;
-import meteordevelopment.meteorclient.systems.modules.misc.swarm.Swarm;
 import meteordevelopment.meteorclient.systems.modules.movement.*;
 import meteordevelopment.meteorclient.systems.modules.movement.elytrafly.ElytraFly;
 import meteordevelopment.meteorclient.systems.modules.movement.speed.Speed;
@@ -616,7 +615,9 @@ public class Modules extends System<Modules> {
         add(new EntityOwner());
         add(new ESP());
         add(new ServerSignals());
+        add(new ServerMarker());
         add(new PlayerWatch());
+        add(new PlayerFinder());
         add(new Freecam());
         add(new FreeLook());
         add(new Fullbright());
@@ -658,6 +659,7 @@ public class Modules extends System<Modules> {
         add(new BuildHeight());
         add(new Collisions());
         add(new ChunkInsights());
+        add(new ChunkStorageScanner());
         add(new ClearedAreas());
         add(new StorageActivity());
         add(new EChestFarmer());
@@ -668,6 +670,8 @@ public class Modules extends System<Modules> {
         add(new NoGhostBlocks());
         add(new Nuker());
         add(new PacketMine());
+        add(new PlayerActivityScanner());
+        add(new SpawnerFinder());
         add(new StashFinder());
         add(new SpawnProofer());
         add(new Timer());
@@ -697,6 +701,5 @@ public class Modules extends System<Modules> {
         add(new StaffList());
         add(new Troubleshooting());
         add(new Spam());
-        add(new Swarm());
     }
 }

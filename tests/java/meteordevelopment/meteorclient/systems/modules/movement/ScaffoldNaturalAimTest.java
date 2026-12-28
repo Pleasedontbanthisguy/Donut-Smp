@@ -9,6 +9,8 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.Shapes;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 public final class ScaffoldNaturalAimTest {
     public static void main(String[] args) {
@@ -38,6 +40,8 @@ public final class ScaffoldNaturalAimTest {
         check(!ScaffoldNaturalAim.canAim(target, support, Direction.SOUTH, support, BlockHitResult.miss(point, Direction.UP, support)), "a missed ray cannot enable early aiming");
         check(ScaffoldNaturalAim.canAim(target, support, Direction.SOUTH, null, hit), "a genuine matching face remains valid without preview");
 
+        visibleFaceSamples();
+
         Vec3 origin = new Vec3(-0.5, 80, 0.5);
         Vec3 forward = ScaffoldNaturalAim.lookahead(origin, Vec3.ZERO, 0, 1, 0.65);
         close(forward.z, 1.15, "stationary start predicts forward input");
@@ -52,6 +56,41 @@ public final class ScaffoldNaturalAimTest {
         check(ScaffoldNaturalAim.lookahead(origin, Vec3.ZERO, 0, 1, 0).equals(origin), "zero disables preview");
         check(ScaffoldNaturalAim.lookahead(origin, Vec3.ZERO, Double.NaN, 1, 1).equals(origin), "invalid input is ignored");
         close(ScaffoldNaturalAim.lookahead(origin, Vec3.ZERO, 0, 1, 50).z, 1.5, "preview cannot extend beyond one block");
+    }
+
+    private static void visibleFaceSamples() {
+        BlockPos support = BlockPos.ZERO;
+        VoxelShape fullBlock = Shapes.block();
+        for (Direction face : Direction.values()) {
+            Vec3 eye = Vec3.atCenterOf(support).add(face.getStepX() * 3, face.getStepY() * 3, face.getStepZ() * 3);
+            Vec3 aim = ScaffoldNaturalAim.visibleAim(support.relative(face), support, face, null, eye, 25,
+                point -> fullBlock.clip(eye, point, support), point -> eye.distanceToSqr(point));
+            check(aim != null, "an unobstructed full face is visible: " + face);
+            close(aim.distanceToSqr(Vec3.atCenterOf(support)), 0.499 * 0.499, "center remains the first choice");
+        }
+
+        Vec3 eye = new Vec3(0.5, 0.5, 3);
+        BlockPos target = support.south();
+        BlockPos obstructionPos = new BlockPos(0, 0, 2);
+        VoxelShape obstruction = Shapes.box(0.4, 0, 0, 0.6, 1, 0.2);
+        var obscured = ScaffoldNaturalAim.visibleAim(target, support, Direction.SOUTH, null, eye, 25, point -> {
+            BlockHitResult blockHit = fullBlock.clip(eye, point, support);
+            BlockHitResult obstructionHit = obstruction.clip(eye, point, obstructionPos);
+            if (obstructionHit != null && (blockHit == null || eye.distanceToSqr(obstructionHit.getLocation()) < eye.distanceToSqr(blockHit.getLocation()))) return obstructionHit;
+            return blockHit;
+        }, point -> Math.abs(point.x - 0.8) + Math.abs(point.y - 0.5));
+        check(obscured != null && obscured.x > 0.5, "an exposed edge is selected when the center is obstructed");
+
+        VoxelShape partial = Shapes.box(0, 0, 0, 1, 0.4, 1);
+        Vec3 partialAim = ScaffoldNaturalAim.visibleAim(target, support, Direction.SOUTH, null, eye, 25,
+            point -> partial.clip(eye, point, support), point -> eye.distanceToSqr(point));
+        check(partialAim != null && partialAim.y < 0.4, "an exposed lower face can be targeted");
+        check(ScaffoldNaturalAim.visibleAim(target, support, Direction.SOUTH, null, eye, 1,
+            point -> fullBlock.clip(eye, point, support), point -> 0) == null, "hits beyond reach are rejected");
+        check(ScaffoldNaturalAim.visibleAim(target, support, Direction.SOUTH, null, eye, 25,
+            point -> null, point -> 0) == null, "fully blocked faces are rejected");
+        check(ScaffoldNaturalAim.visibleAim(target, support, Direction.NORTH, null, eye, 25,
+            point -> fullBlock.clip(eye, point, support), point -> 0) == null, "the wrong hit face cannot be selected");
     }
 
     private static void close(double actual, double expected, String message) {

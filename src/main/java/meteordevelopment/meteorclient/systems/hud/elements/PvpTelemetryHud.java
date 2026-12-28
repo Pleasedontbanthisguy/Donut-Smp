@@ -10,10 +10,10 @@ import meteordevelopment.meteorclient.systems.hud.Hud;
 import meteordevelopment.meteorclient.systems.hud.HudElement;
 import meteordevelopment.meteorclient.systems.hud.HudElementInfo;
 import meteordevelopment.meteorclient.systems.hud.HudRenderer;
+import meteordevelopment.meteorclient.utils.network.ConnectionLatency;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import net.minecraft.client.multiplayer.ClientPacketListener;
-import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -25,12 +25,12 @@ import static meteordevelopment.meteorclient.MeteorClient.mc;
 
 public final class PvpTelemetryHud extends HudElement {
     public static final HudElementInfo<PvpTelemetryHud> INFO = new HudElementInfo<>(Hud.GROUP, "pvp-telemetry",
-        "Shows local cooldown, motion, inventory and server-reported ping snapshots.", PvpTelemetryHud::new);
+        "Shows local cooldown, motion, inventory and connection latency snapshots.", PvpTelemetryHud::new);
     private static final EquipmentSlot[] ARMOR = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
     private static final Color TRACK = new Color(0, 0, 0, 150);
     private final SettingGroup general = settings.getDefaultGroup();
     private final Setting<Boolean> showPing = general.add(new BoolSetting.Builder().name("reported-ping")
-        .description("Show the player-list ping and the range of up to eight one-second snapshots. This is not a fresh RTT measurement.").defaultValue(true).build());
+        .description("Show measured round-trip latency and the range of up to eight samples. If unavailable, show the reported player-list ping.").defaultValue(true).build());
     private final Setting<Boolean> showMotion = general.add(new BoolSetting.Builder().name("motion-and-blocking")
         .description("Show local movement and blocking state. These do not confirm a critical hit or server shield state.").defaultValue(true).build());
     private final Setting<Boolean> showArmor = general.add(new BoolSetting.Builder().name("armor")
@@ -53,7 +53,8 @@ public final class PvpTelemetryHud extends HudElement {
     private final CombatTelemetryStats history = new CombatTelemetryStats();
     private final List<String> lines = new ArrayList<>(6);
     private ClientPacketListener connection;
-    private int ping = -1, ticksUntilSample, lowestArmor = -1, equipped, totems;
+    private ConnectionLatency.Reading ping = ConnectionLatency.UNKNOWN;
+    private int lowestArmor = -1, equipped, totems;
     private float cooldown;
     private String horizontalSpeed = "0.0";
     private String motion = "Unknown", blocking = "Unknown";
@@ -68,23 +69,18 @@ public final class PvpTelemetryHud extends HudElement {
         if (mc.player == null || mc.level == null || mc.getConnection() == null) {
             connection = null;
             history.clear();
-            ping = -1;
-            ticksUntilSample = 0;
+            ping = ConnectionLatency.UNKNOWN;
             return;
         }
         if (connection != mc.getConnection()) {
             connection = mc.getConnection();
             history.clear();
-            ping = -1;
-            ticksUntilSample = 0;
+            ping = ConnectionLatency.UNKNOWN;
         }
-        if (ticksUntilSample-- <= 0) {
-            ticksUntilSample = 19;
-            PlayerInfo info = connection.getPlayerInfo(mc.player.getUUID());
-            ping = mc.isLocalServer() || info == null ? -1 : info.getLatency();
-            if (ping < 0) history.clear();
-            else history.addPing(ping);
-        }
+        var previous = ping;
+        ping = showPing.get() ? ConnectionLatency.read() : ConnectionLatency.UNKNOWN;
+        if (!ping.measured()) history.clear();
+        else if (ping.sampleId() != previous.sampleId()) history.addPing(ping.millis());
 
         cooldown = CombatTelemetryStats.cooldown(mc.player.getAttackStrengthScale(0));
         var velocity = mc.player.getDeltaMovement();
@@ -119,9 +115,9 @@ public final class PvpTelemetryHud extends HudElement {
         lines.clear();
         lines.add("Cooldown (client) " + Math.round(displayedCooldown * 100) + "%");
         if (showPing.get()) {
-            if (preview) lines.add("Ping (reported) 65ms · range 12ms / 8");
-            else if (ping < 0) lines.add("Ping (reported) unavailable");
-            else lines.add("Ping (reported) " + ping + "ms" + (history.count() < 2 ? "" : " · range " + history.range() + "ms / " + history.count()));
+            if (preview) lines.add("Ping 65 ms · range 12 ms / 8");
+            else if (ping.isReported()) lines.add("Ping (reported) " + ping.format());
+            else lines.add("Ping " + ping.format() + (history.count() < 2 ? "" : " · range " + history.range() + " ms / " + history.count()));
         }
         if (showMotion.get()) {
             lines.add("Motion " + (preview ? "falling" : motion) + " · blocking " + (preview ? "no" : blocking));

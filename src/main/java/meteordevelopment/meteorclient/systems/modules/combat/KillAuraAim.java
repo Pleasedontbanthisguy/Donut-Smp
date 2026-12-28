@@ -7,6 +7,8 @@ package meteordevelopment.meteorclient.systems.modules.combat;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.function.Predicate;
+
 /** Small, deterministic rotation steps for a single observed target. */
 final class KillAuraAim {
     private KillAuraAim() {}
@@ -37,6 +39,23 @@ final class KillAuraAim {
 
     static boolean canAttack(Step step, boolean useHitbox, Vec3 eye, AABB box) {
         return step != null && (step.aligned() || useHitbox && hitsBox(step.yaw(), step.pitch(), eye, box));
+    }
+
+    /** Tries four points just inside the sides of an observed hitbox. */
+    static Vec3 visibleSide(AABB box, Predicate<Vec3> visible) {
+        if (box == null || visible == null || !Double.isFinite(box.minX) || !Double.isFinite(box.minY)
+            || !Double.isFinite(box.minZ) || !Double.isFinite(box.maxX) || !Double.isFinite(box.maxY)
+            || !Double.isFinite(box.maxZ) || box.maxX <= box.minX || box.maxY <= box.minY || box.maxZ <= box.minZ) return null;
+        Vec3 center = box.getCenter();
+        double dx = (box.maxX - box.minX) * 0.4, dz = (box.maxZ - box.minZ) * 0.4;
+        Vec3 point = center.add(-dx, 0, 0);
+        if (visible.test(point)) return point;
+        point = center.add(dx, 0, 0);
+        if (visible.test(point)) return point;
+        point = center.add(0, 0, -dz);
+        if (visible.test(point)) return point;
+        point = center.add(0, 0, dz);
+        return visible.test(point) ? point : null;
     }
 
     /** Checks the queued rotation against the latest observed hitbox, not a guessed future position. */

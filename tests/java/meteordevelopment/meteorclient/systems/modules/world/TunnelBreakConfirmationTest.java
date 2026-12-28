@@ -72,6 +72,21 @@ public final class TunnelBreakConfirmationTest {
         tracker.observe(ore, false);
         for (int i = 0; i < 98; i++) check(tracker.tick(true) == Result.Waiting, "a longer timeout still waits for confirmation");
         check(tracker.tick(true) == Result.Rejected, "a longer timeout must still stop on an uncorrected solid response");
+
+        tracker.clear();
+        tracker.begin(ore);
+        tracker.predictedAir();
+        for (int i = 0; i < 19; i++) check(tracker.tick(false) == Result.Waiting, "allow time for a delayed server update");
+        check(tracker.tick(false) == Result.Restored, "a block that stays restored can enter bounded recovery early");
+
+        tracker.clear();
+        tracker.begin(ore);
+        tracker.predictedAir();
+        for (int i = 0; i < 15; i++) check(tracker.tick(false) == Result.Waiting, "a short restoration must wait");
+        check(tracker.tick(true) == Result.Waiting, "unconfirmed predicted air must never allow movement");
+        for (int i = 0; i < 19; i++) check(tracker.tick(false) == Result.Waiting, "a new restoration gets a fresh grace period");
+        tracker.observe(ore, true);
+        check(tracker.tick(true) == Result.Confirmed, "server air during the grace period still confirms normally");
     }
 
     private static void check(boolean condition, String message) {

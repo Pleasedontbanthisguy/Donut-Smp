@@ -7,16 +7,26 @@ import meteordevelopment.meteorclient.systems.modules.player.AutoRtpLiveProbe;
 import meteordevelopment.meteorclient.systems.modules.player.AutoAuctionLiveProbe;
 import meteordevelopment.meteorclient.systems.modules.ModuleBindLiveProbe;
 import meteordevelopment.meteorclient.systems.modules.combat.KillAuraLiveProbe;
+import meteordevelopment.meteorclient.systems.modules.combat.KillAuraSideAimProbe;
+import meteordevelopment.meteorclient.systems.modules.render.DeepStorageLiveProbe;
+import meteordevelopment.meteorclient.systems.modules.render.StorageDistanceLiveProbe;
+import meteordevelopment.meteorclient.systems.modules.render.ESPCrowdedStudyProbe;
+import meteordevelopment.meteorclient.systems.modules.render.StorageDiagnosticLiveProbe;
+import meteordevelopment.meteorclient.systems.modules.render.StorageMaskedServerProbe;
+import meteordevelopment.meteorclient.systems.modules.render.StorageChunkMaskProbe;
 import meteordevelopment.meteorclient.systems.modules.render.GlobalEventLiveProbe;
 import meteordevelopment.meteorclient.systems.modules.render.PlayerRadarLiveProbe;
 import meteordevelopment.meteorclient.systems.modules.render.PlayerGlowLiveProbe;
 import meteordevelopment.meteorclient.systems.modules.render.StorageFadeLiveProbe;
+import meteordevelopment.meteorclient.systems.modules.render.ServerMarkerWireProbe;
 import meteordevelopment.meteorclient.systems.modules.movement.ScaffoldClickLiveProbe;
 import meteordevelopment.meteorclient.systems.modules.world.TunnelContinuousLiveProbe;
+import meteordevelopment.meteorclient.systems.modules.world.RaidTunnelLiveProbe;
 import meteordevelopment.meteorclient.systems.modules.world.TunnelPiercingLiveProbe;
 import meteordevelopment.meteorclient.systems.modules.world.TunnelChunkWaitLiveProbe;
 import meteordevelopment.meteorclient.systems.modules.world.ClearedAreaRangeLiveProbe;
 import meteordevelopment.meteorclient.systems.modules.world.SharedScanLiveProbe;
+import meteordevelopment.meteorclient.systems.modules.world.ChunkSectionSurveyLiveProbe;
 import meteordevelopment.orbit.listeners.ConsumerListener;
 import net.fabricmc.api.ClientModInitializer;
 
@@ -24,6 +34,70 @@ public final class GuiRegressionEntrypoint implements ClientModInitializer {
     private boolean ran;
     @Override
     public void onInitializeClient() {
+        if (Boolean.getBoolean("projectu.paperPlayerEspRegression")) {
+            meteordevelopment.meteorclient.systems.modules.render.PaperPlayerEspProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.playerSpawnReportRegression")) {
+            meteordevelopment.meteorclient.systems.modules.render.ESPPlayerPacketLiveProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.spawnerDataRegression")) {
+            meteordevelopment.meteorclient.systems.modules.world.SpawnerDataLiveProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.finderBurstRegression")) {
+            meteordevelopment.meteorclient.systems.modules.misc.PlayerFinderBurstProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.paperHidePlayerRegression")) {
+            meteordevelopment.meteorclient.systems.modules.misc.PaperHidePlayerProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.paperAntiXrayRegression")) {
+            meteordevelopment.meteorclient.systems.modules.render.PaperAntiXrayProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.storageChunkMaskRegression")) {
+            StorageChunkMaskProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.storageMaskedServerRegression")) {
+            StorageMaskedServerProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.chunkSectionSurveyRegression")) {
+            ChunkSectionSurveyLiveProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.raidTunnelLiveRegression")) {
+            RaidTunnelLiveProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.killAuraSideAimRegression")) {
+            KillAuraSideAimProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.espCrowdedStudy")) {
+            ESPCrowdedStudyProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.storageDiagnosticLiveRegression")) {
+            StorageDiagnosticLiveProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.storageDistanceLiveRegression")) {
+            StorageDistanceLiveProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.deepStorageLiveRegression")) {
+            DeepStorageLiveProbe.install();
+            return;
+        }
+        if (Boolean.getBoolean("projectu.markerWireRegression")) {
+            ServerMarkerWireProbe.install();
+            return;
+        }
         if (Boolean.getBoolean("projectu.auctionLiveRegression")) {
             AutoAuctionLiveProbe.install();
             return;

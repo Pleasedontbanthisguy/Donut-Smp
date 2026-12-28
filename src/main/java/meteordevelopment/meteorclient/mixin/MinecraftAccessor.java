@@ -45,6 +45,9 @@ public interface MinecraftAccessor {
     @Accessor("rightClickDelay")
     int meteor$getRightClickDelay();
 
+    @Accessor("rightClickDelay")
+    void meteor$setRightClickDelay(int delay);
+
     @Invoker("startUseItem")
     void meteor$startUseItem();
 

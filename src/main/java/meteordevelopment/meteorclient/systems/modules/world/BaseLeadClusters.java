@@ -95,6 +95,16 @@ final class BaseLeadClusters {
 
     /** The caller's filter is applied before deduplication and the result cap. */
     static List<Lead> find(List<Snapshot> snapshots, List<BlockPos> clearedFloors, Predicate<Lead> filter) {
+        List<Lead> ranked = candidates(snapshots, clearedFloors, filter);
+        ranked.sort(STRONGEST);
+        return distinct(ranked, MAX_LEADS);
+    }
+
+    static List<Lead> candidates(List<Snapshot> snapshots, List<BlockPos> clearedFloors) {
+        return candidates(snapshots, clearedFloors, lead -> true);
+    }
+
+    private static List<Lead> candidates(List<Snapshot> snapshots, List<BlockPos> clearedFloors, Predicate<Lead> filter) {
         Map<Key, Cell> cells = new HashMap<>();
         for (Snapshot snapshot : snapshots) for (Cell cell : snapshot.cells()) cells.put(cell.key(), cell);
         Set<Key> clearings = new java.util.HashSet<>();
@@ -131,15 +141,26 @@ final class BaseLeadClusters {
                 if (filter.test(lead)) raw.add(lead);
             }
         }
-        raw.sort(Comparator.comparingInt(Lead::score).reversed()
-            .thenComparing(Comparator.comparingInt((Lead l) -> l.evidence().size()).reversed())
-            .thenComparingInt(l -> l.anchor().getX()).thenComparingInt(l -> l.anchor().getY()).thenComparingInt(l -> l.anchor().getZ()));
+        return raw;
+    }
+
+    static final Comparator<Lead> STRONGEST = Comparator.comparingInt(Lead::score).reversed()
+        .thenComparing(Comparator.comparingInt((Lead l) -> l.evidence().size()).reversed())
+        .thenComparingInt(l -> l.anchor().getX()).thenComparingInt(l -> l.anchor().getY()).thenComparingInt(l -> l.anchor().getZ());
+
+    static List<Lead> strongest(List<Lead> candidates, int limit) {
+        List<Lead> ranked = new ArrayList<>(candidates);
+        ranked.sort(STRONGEST);
+        return distinct(ranked, limit);
+    }
+
+    static List<Lead> distinct(List<Lead> ranked, int limit) {
         List<Lead> selected = new ArrayList<>();
-        for (Lead lead : raw) {
+        for (Lead lead : ranked) {
             boolean overlap = false;
             for (Lead old : selected) if (near(lead.anchor(), old.anchor())) { overlap = true; break; }
             if (!overlap) selected.add(lead);
-            if (selected.size() == MAX_LEADS) break;
+            if (selected.size() >= limit) break;
         }
         return List.copyOf(selected);
     }

@@ -31,6 +31,8 @@ final class StorageSoundClues {
 
     record Clue(double x, double y, double z, String label, long time) {}
 
+    static boolean recognizes(Identifier sound) { return sound != null && LABELS.containsKey(sound); }
+
     private final LinkedHashMap<BlockPos, Clue> clues = new LinkedHashMap<>();
 
     void observe(Identifier sound, double x, double y, double z, long now) {

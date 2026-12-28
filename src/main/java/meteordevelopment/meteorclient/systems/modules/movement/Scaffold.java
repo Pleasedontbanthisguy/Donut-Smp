@@ -60,7 +60,7 @@ public class Scaffold extends Module {
     private final Setting<Integer> naturalTurnSpeed = sgGeneral.add(new IntSetting.Builder()
         .name("natural-turn-speed")
         .description("Maximum camera turn in degrees per tick during natural placement.")
-        .defaultValue(12)
+        .defaultValue(30)
         .range(1, 45)
         .sliderRange(1, 30)
         .visible(naturalPlacement::get)
@@ -69,10 +69,10 @@ public class Scaffold extends Module {
 
     private final Setting<Integer> naturalDelay = sgGeneral.add(new IntSetting.Builder()
         .name("natural-place-delay")
-        .description("Minimum ticks between natural placement attempts.")
-        .defaultValue(4)
-        .range(4, 20)
-        .sliderRange(4, 20)
+        .description("Minimum ticks between automatic natural placement attempts. Faster placement may be rejected by servers.")
+        .defaultValue(1)
+        .range(1, 20)
+        .sliderRange(1, 20)
         .visible(naturalPlacement::get)
         .build()
     );
@@ -471,11 +471,11 @@ public class Scaffold extends Module {
             BlockPos support = target.relative(direction);
             if (!validNaturalSupport(support)) continue;
             Direction face = direction.getOpposite();
-            Vec3 aim = Vec3.atCenterOf(support).add(face.getStepX() * 0.499, face.getStepY() * 0.499, face.getStepZ() * 0.499);
-            if (previewFloor != null && eye.distanceToSqr(aim) > reachSquared) continue;
-            var hit = mc.level.clip(new ClipContext(eye, aim, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, mc.player));
-            if (!hit.getBlockPos().equals(support) || eye.distanceToSqr(hit.getLocation()) > reachSquared
-                || !ScaffoldNaturalAim.canAim(target, support, face, previewFloor, hit)) continue;
+            Vec3 aim = ScaffoldNaturalAim.visibleAim(target, support, face, previewFloor, eye, reachSquared,
+                point -> mc.level.clip(new ClipContext(eye, point, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, mc.player)),
+                point -> Math.abs(Mth.wrapDegrees((float) Rotations.getYaw(point) - mc.player.getYRot()))
+                    + Math.abs(Rotations.getPitch(point) - mc.player.getXRot()));
+            if (aim == null) continue;
             double turn = Math.abs(Mth.wrapDegrees((float) Rotations.getYaw(aim) - mc.player.getYRot()))
                 + Math.abs(Rotations.getPitch(aim) - mc.player.getXRot());
             if (turn < bestTurn) {
@@ -543,9 +543,13 @@ public class Scaffold extends Module {
             || !BlockUtils.canPlaceBlock(target.target(), true, blockItem.getBlock())) return;
         if (item.getHand() == null) mc.player.getInventory().setSelectedSlot(item.slot());
         naturalCooldown = naturalDelay.get();
-        ((MinecraftAccessor) mc).meteor$startUseItem();
-        if (render.get() && !mc.level.getBlockState(target.target()).canBeReplaced())
-            RenderUtils.renderTickingBlock(target.target(), sideColor.get(), lineColor.get(), shapeMode.get(), 0, 8, true, false);
+        MinecraftAccessor client = (MinecraftAccessor) mc;
+        client.meteor$startUseItem();
+        if (!mc.level.getBlockState(target.target()).canBeReplaced()) {
+            // Shorten vanilla's use cooldown only after our block was actually placed.
+            client.meteor$setRightClickDelay(Math.min(client.meteor$getRightClickDelay(), naturalDelay.get()));
+            if (render.get()) RenderUtils.renderTickingBlock(target.target(), sideColor.get(), lineColor.get(), shapeMode.get(), 0, 8, true, false);
+        }
     }
 
     private boolean matchesNaturalHit(NaturalTarget target) {

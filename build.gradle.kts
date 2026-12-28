@@ -52,6 +52,15 @@ val launcher = sourceSets.create("launcher") {
     java.srcDir("src/launcher/java")
 }
 
+
+// Compile the same small protocol into the client and dedicated-server artifacts.
+sourceSets.main { java.srcDir("src/markerProtocol/java") }
+val markerServer = sourceSets.create("markerServer") {
+    java.srcDir("src/markerProtocol/java")
+    compileClasspath += sourceSets.main.get().compileClasspath
+    runtimeClasspath += configurations.runtimeClasspath.get()
+}
+
 configurations {
     // include mods
     implementation.configure {
@@ -77,6 +86,8 @@ dependencies {
 
     val fapiVersion = libs.versions.fabric.api.get()
     modInclude(fabricApi.module("fabric-api-base", fapiVersion))
+    modInclude(fabricApi.module("fabric-networking-api-v1", fapiVersion))
+    add(markerServer.implementationConfigurationName, fabricApi.module("fabric-command-api-v2", fapiVersion))
     modInclude(fabricApi.module("fabric-resource-loader-v1", fapiVersion))
 
     // Compat fixes
@@ -135,8 +146,8 @@ listOf("api", "implementation", "include").forEach { configName ->
 val regression = sourceSets.create("regression") {
     java.srcDir("tests/java")
     resources.srcDir("tests/resources")
-    compileClasspath += sourceSets.main.get().output + sourceSets.main.get().compileClasspath
-    runtimeClasspath += sourceSets.main.get().runtimeClasspath
+    compileClasspath += sourceSets.main.get().output + sourceSets.main.get().compileClasspath + markerServer.output
+    runtimeClasspath += sourceSets.main.get().runtimeClasspath + markerServer.output
 }
 
 val regressionChecks = tasks.register("regressionChecks") {
@@ -169,6 +180,7 @@ loom {
 
     mods {
         create("project-u-regression") { sourceSet(regression) }
+        create("meteor-server-markers") { sourceSet(markerServer) }
     }
 
     runs {
@@ -177,6 +189,13 @@ loom {
             source(regression)
             runDir("build/gui-regression")
             vmArg("-Dprojectu.guiRegression=true")
+        }
+
+        create("markerWireRegression") {
+            client()
+            source(regression)
+            runDir("build/marker-wire-regression")
+            vmArg("-Dprojectu.markerWireRegression=true")
         }
     }
 }
@@ -206,6 +225,16 @@ fun toMinecraftCompat(version: String): String {
     return version
 }
 
+val markerServerJar = tasks.register<Jar>("markerServerJar") {
+    group = "build"
+    description = "Packages the dedicated server companion for the Server Marker overlay."
+    archiveBaseName.set("meteor-server-markers")
+    from(markerServer.output)
+    from("LICENSE")
+}
+
+tasks.assemble { dependsOn(markerServerJar) }
+
 tasks {
     processResources {
         val buildNumber = providers.gradleProperty("build_number").getOrElse("")
@@ -224,6 +253,17 @@ tasks {
         filesMatching("fabric.mod.json") {
             expand(propertyMap)
         }
+    }
+
+    named<ProcessResources>(markerServer.processResourcesTaskName) {
+        val metadata = mapOf(
+            "version" to project.version,
+            "minecraft_version" to toMinecraftCompat(libs.versions.minecraft.get()),
+            "loader_version" to libs.versions.fabric.loader.get(),
+            "jdk_version" to libs.versions.jdk.get()
+        )
+        inputs.properties(metadata)
+        filesMatching("fabric.mod.json") { expand(metadata) }
     }
 
     // Compile launcher with Java 8 for backwards compatibility

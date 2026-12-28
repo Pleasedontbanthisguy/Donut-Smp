@@ -24,6 +24,7 @@ import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
+import meteordevelopment.meteorclient.systems.modules.render.Freecam;
 import meteordevelopment.meteorclient.systems.waypoints.Waypoint;
 import meteordevelopment.meteorclient.systems.waypoints.Waypoints;
 import meteordevelopment.meteorclient.utils.Utils;
@@ -58,6 +59,7 @@ import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3d;
 
 import java.io.IOException;
@@ -87,7 +89,7 @@ public class ChunkInsights extends Module {
     private final SettingGroup colors = settings.createGroup("Colors");
 
     private final Setting<View> view = general.add(new EnumSetting.Builder<View>()
-        .name("view").description("Choose activity clues, underground points of interest, or storage.")
+        .name("view").description("Choose activity clues, underground finds, storage, or a combined section survey.")
         .defaultValue(View.Activity).build());
     private final Setting<Integer> budget = general.add(new IntSetting.Builder()
         .name("blocks-per-tick").description("Maximum block positions scanned per client tick. Shares a combined limit with Storage ESP's block-state scan.")
@@ -111,6 +113,20 @@ public class ChunkInsights extends Module {
     private final Setting<Boolean> baseLeads = general.add(new BoolSetting.Builder()
         .name("base-leads").description("Combine nearby loaded evidence into ranked leads. Enable Cleared Areas to include measured floors; generated structures can still match.")
         .defaultValue(false).onChanged(_ -> resetBaseLeads()).build());
+    private final Setting<BaseLeadBrowser.Order> leadBrowserOrder = general.add(new EnumSetting.Builder<BaseLeadBrowser.Order>()
+        .name("lead-browser-order").description("Order the base-lead list by score or distance; refresh the list after changing.")
+        .defaultValue(BaseLeadBrowser.Order.Strongest).visible(baseLeads::get).build());
+    private final Setting<Integer> leadDisplayLimit = general.add(new IntSetting.Builder()
+        .name("base-lead-display-limit").description("Maximum distinct base leads shown in the list and world overlay.")
+        .defaultValue(128).range(32, 256).sliderRange(32, 256).visible(baseLeads::get)
+        .onChanged(_ -> invalidateBaseLeadOverlay()).build());
+    private final Setting<Integer> leadBrowserMinimum = general.add(new IntSetting.Builder()
+        .name("lead-browser-minimum-score").description("Minimum score in the base-lead list; does not change scanning or overlays.")
+        .defaultValue(0).range(0, 17).sliderRange(0, 17).visible(baseLeads::get).build());
+    private final Setting<Boolean> leadBrowserGenerated = general.add(new BoolSetting.Builder()
+        .name("lead-browser-include-generated")
+        .description("Include leads near detected spawners, trial spawners or vaults in the list; does not change scanning or overlays.")
+        .defaultValue(true).visible(baseLeads::get).build());
     private final Setting<Boolean> mobs = general.add(new BoolSetting.Builder()
         .name("tracked-mobs").description("Outline currently tracked mobs in activity view.")
         .defaultValue(true).visible(() -> view.get() == View.Activity).build());
@@ -135,6 +151,9 @@ public class ChunkInsights extends Module {
     private final Setting<Boolean> labels = display.add(new BoolSetting.Builder()
         .name("clue-labels").description("Labels each detected pattern or point of interest once per chunk.")
         .defaultValue(true).build());
+    private final Setting<Integer> sectionSurveyRadius = display.add(new IntSetting.Builder()
+        .name("section-survey-radius").description("Draw the section survey within this many chunks of the camera.")
+        .defaultValue(4).range(1, 8).sliderRange(1, 8).visible(() -> view.get() == View.SectionSurvey).build());
     private final Setting<Boolean> activityGrid = display.add(new BoolSetting.Builder()
         .name("activity-grid").description("Show nearby loaded chunk clue scores and scan status; scores are not proof of a base.")
         .defaultValue(false).visible(() -> view.get() == View.Activity).build());
@@ -219,7 +238,7 @@ public class ChunkInsights extends Module {
     private final Vector3d labelPos = new Vector3d();
     private final WorldMarkerLabelLayout labelLayout = new WorldMarkerLabelLayout();
     private final BaseLeadOverlay leadOverlayState = new BaseLeadOverlay();
-    private final BaseLeadComputation leadComputation = new BaseLeadComputation();
+    private final BaseLeadComputation leadComputation = new BaseLeadComputation(BaseLeadClusters::candidates);
     private SurveyFilter surveyFilter;
     private final BaseLeadComputation surveyComputation = new BaseLeadComputation(
         (snapshots, floors) -> BaseLeadClusters.find(snapshots, floors, surveyFilter::matches));
@@ -344,7 +363,7 @@ public class ChunkInsights extends Module {
 
     @EventHandler
     private void onBlock(BlockUpdateEvent event) {
-        if (mc.level == null || event.oldState == null || event.oldState == event.newState) return;
+        if (mc.level == null || event.oldState == null || !scanAffected(event.oldState, event.newState)) return;
         checkLevel();
         ChunkPos pos = new ChunkPos(event.pos.getX() >> 4, event.pos.getZ() >> 4);
         if (removeLeadCells(pos) || clearedAreaActive()) leadOverlayState.chunkChanged(pos);
@@ -356,6 +375,9 @@ public class ChunkInsights extends Module {
         }
         if (chunk != null) {
             Result previous = results.get(pos);
+            if (previous != null && surveyCategory(event.oldState.getBlock()) != surveyCategory(event.newState.getBlock())) {
+                previous.surveyStale = true;
+            }
             if ((previous == null || previous.partial)
                 && (isStorage(event.oldState.getBlock()) || isStorage(event.newState.getBlock()))) {
                 previewStorage(chunk, event.pos, event.newState);
@@ -367,6 +389,17 @@ public class ChunkInsights extends Module {
             scheduleNeighbors(pos, x < reach ? -1 : 0, x >= 16 - reach ? 1 : 0,
                 z < reach ? -1 : 0, z >= 16 - reach ? 1 : 0);
         }
+    }
+
+    /** State-only changes can be ignored when every predicate used by the scan and floor overlay is unchanged. */
+    static boolean scanAffected(BlockState before, BlockState after) {
+        if (before == null || after == null) return true;
+        if (before == after) return false;
+        return before.getBlock() != after.getBlock()
+            || before.isAir() != after.isAir()
+            || before.isSolid() != after.isSolid()
+            || before.getFluidState() != after.getFluidState()
+            || ClearedAreas.classify(before) != ClearedAreas.classify(after);
     }
 
     @EventHandler
@@ -590,7 +623,7 @@ public class ChunkInsights extends Module {
     }
 
     enum Kind { BUILD, BUILDING_MATERIAL, CIRCUIT, FARM, LIGHT, WATER, TUNNEL, DEEP_TUNNEL, COVERED, SHAFT, SPAWNER, SPIDER, TRIAL_SPAWNER, VAULT, GEODE, DEBRIS, STORAGE }
-    private record Marker(BlockPos pos, Kind kind) {}
+    record Marker(BlockPos pos, Kind kind) {}
 
     static final class Result {
         final ChunkPos pos;
@@ -598,9 +631,19 @@ public class ChunkInsights extends Module {
         final int score, storage, poi;
         final boolean partial;
         final Map<Kind, Integer> evidence;
+        final int surveyed;
+        private List<ChunkSectionSurvey.Band> bands;
+        boolean surveyStale;
         Result(ChunkPos pos, List<Marker> markers, int score, int storage, int poi, Map<Kind, Integer> evidence, boolean partial) {
             this.pos = pos; this.markers = markers; this.score = score; this.storage = storage; this.poi = poi;
             this.evidence = Map.copyOf(evidence); this.partial = partial;
+            this.surveyed = storage + evidence.getOrDefault(Kind.SPAWNER, 0)
+                + evidence.getOrDefault(Kind.SPIDER, 0) + evidence.getOrDefault(Kind.TRIAL_SPAWNER, 0);
+        }
+
+        List<ChunkSectionSurvey.Band> surveyBands() {
+            if (bands == null) bands = ChunkSectionSurvey.group(markers, partial, surveyed);
+            return bands;
         }
     }
 
@@ -803,7 +846,12 @@ public class ChunkInsights extends Module {
     static boolean isCrafted(Block b) { return b == Blocks.CRAFTING_TABLE || b == Blocks.FURNACE || b == Blocks.BLAST_FURNACE || b == Blocks.SMOKER || b == Blocks.ANVIL || b == Blocks.CHIPPED_ANVIL || b == Blocks.DAMAGED_ANVIL || b == Blocks.ENCHANTING_TABLE || b == Blocks.CARTOGRAPHY_TABLE || b == Blocks.FLETCHING_TABLE || b == Blocks.SMITHING_TABLE || b == Blocks.BREWING_STAND || b == Blocks.LECTERN || b instanceof BedBlock || b == Blocks.BEACON || b == Blocks.LODESTONE || b == Blocks.RESPAWN_ANCHOR || b == Blocks.JUKEBOX || b == Blocks.NOTE_BLOCK || b == Blocks.GRINDSTONE || b == Blocks.STONECUTTER || b == Blocks.LOOM; }
 
     private boolean matches(Result result) {
-        return switch (view.get()) { case Activity -> result.score >= minimumScore.get(); case Underground -> result.poi > 0; case Storage -> result.storage > 0; };
+        return switch (view.get()) {
+            case Activity -> result.score >= minimumScore.get();
+            case Underground -> result.poi > 0;
+            case Storage -> result.storage > 0;
+            case SectionSurvey -> result.surveyed > 0;
+        };
     }
     private boolean matches(Kind kind) {
         return matches(view.get(), kind);
@@ -813,7 +861,27 @@ public class ChunkInsights extends Module {
             case Activity -> switch (kind) { case BUILD, BUILDING_MATERIAL, CIRCUIT, FARM, LIGHT, WATER, TUNNEL, DEEP_TUNNEL, COVERED, SHAFT, STORAGE -> true; default -> false; };
             case Underground -> kind == Kind.SPAWNER || kind == Kind.SPIDER || kind == Kind.TRIAL_SPAWNER || kind == Kind.VAULT || kind == Kind.GEODE || kind == Kind.DEBRIS;
             case Storage -> kind == Kind.STORAGE;
+            case SectionSurvey -> ChunkSectionSurvey.includes(kind);
         };
+    }
+
+    private static int surveyCategory(Block block) {
+        if (isStorage(block)) return 1;
+        return block == Blocks.SPAWNER || block == Blocks.TRIAL_SPAWNER ? 2 : 0;
+    }
+
+    private boolean surveyVisible(Result result, Vec3 camera, int radius) {
+        if (result.surveyed == 0 || result.surveyStale) return false;
+        int centerX = Mth.floor(camera.x) >> 4, centerZ = Mth.floor(camera.z) >> 4;
+        if (Math.abs(result.pos.x() - centerX) > radius || Math.abs(result.pos.z() - centerZ) > radius) return false;
+        Work scanned = work.get(result.pos);
+        return scanned != null && loaded(result.pos) == scanned.chunk;
+    }
+
+    private Color surveyColor(ChunkSectionSurvey.Band band) {
+        if (band.spawners() == 0) return storageColor.get();
+        if (band.storage() == 0) return poiColor.get();
+        return chunkColor.get();
     }
     private Color color(Kind kind) {
         return switch (kind) { case LIGHT -> lightColor.get(); case WATER -> waterColor.get(); case SPAWNER, SPIDER, TRIAL_SPAWNER, VAULT, GEODE, DEBRIS -> poiColor.get(); case STORAGE -> storageColor.get(); default -> activityColor.get(); };
@@ -858,6 +926,20 @@ public class ChunkInsights extends Module {
     @EventHandler
     private void onRender3D(Render3DEvent event) {
         if (mc.level == null || mc.player == null || level != mc.level) return;
+        if (view.get() == View.SectionSurvey) {
+            Vec3 camera = mc.gameRenderer.mainCamera().position();
+            int radius = sectionSurveyRadius.get();
+            for (Result result : results.values()) {
+                if (!surveyVisible(result, camera, radius)) continue;
+                for (var band : result.surveyBands()) {
+                    BlockPos min = band.min(), max = band.max();
+                    Color color = surveyColor(band);
+                    event.renderer.box(min.getX(), min.getY(), min.getZ(),
+                        max.getX() + 1, max.getY() + 1, max.getZ() + 1, color, color, ShapeMode.Lines, 0);
+                }
+            }
+            return;
+        }
         boolean focused = focusingLeads();
         if (wantsBaseLeadOverlay() && view.get() == View.Activity) for (var lead : leadOverlayState.leads()) {
             if (!onScreenLead(lead)) continue;
@@ -952,10 +1034,11 @@ public class ChunkInsights extends Module {
             boolean focused = focusingLeads();
             if (wantsBaseLeadOverlay() && view.get() == View.Activity) {
                 int visible = 0;
+                Vec3 origin = baseLeadOrigin();
                 for (var lead : leadOverlayState.leads()) {
                     if (!onScreenLead(lead)) continue;
                     BlockPos pos = lead.anchor();
-                    int distance = (int) Math.round(Math.sqrt(pos.distToCenterSqr(mc.player.position())));
+                    int distance = (int) Math.round(Math.sqrt(pos.distToCenterSqr(origin)));
                     drawLabel(event, BaseLeadOverlay.label(lead, distance), pos.getX() + 0.5, pos.getY() + 2, pos.getZ() + 0.5, storageColor.get());
                     if (++visible == 8) break;
                 }
@@ -970,15 +1053,27 @@ public class ChunkInsights extends Module {
                 }
             }
             List<Result> labelResults = new ArrayList<>();
-            for (Result result : results.values()) if (!focused && matches(result)) labelResults.add(result);
+            boolean survey = view.get() == View.SectionSurvey;
+            Vec3 camera = survey ? mc.gameRenderer.mainCamera().position() : mc.player.position();
+            int radius = sectionSurveyRadius.get();
+            for (Result result : results.values()) {
+                if (!focused && (survey ? surveyVisible(result, camera, radius) : matches(result))) labelResults.add(result);
+            }
             if (declutterLabels.get()) {
-                double playerX = mc.player.getX(), playerZ = mc.player.getZ();
                 labelResults.sort(Comparator.comparingDouble(result -> {
-                    double dx = result.pos.getMiddleBlockX() - playerX, dz = result.pos.getMiddleBlockZ() - playerZ;
+                    double dx = result.pos.getMiddleBlockX() - camera.x, dz = result.pos.getMiddleBlockZ() - camera.z;
                     return dx * dx + dz * dz;
                 }));
             }
             for (Result result : labelResults) {
+                if (survey) {
+                    for (var band : result.surveyBands()) {
+                        BlockPos min = band.min(), max = band.max();
+                        drawLabel(event, band.label(), (min.getX() + max.getX() + 1) * 0.5, max.getY() + 1.35,
+                            (min.getZ() + max.getZ() + 1) * 0.5, surveyColor(band));
+                    }
+                    continue;
+                }
                 if (view.get() == View.Activity) drawLabel(event, detail.get() == Detail.Expert ? "Clue score " + result.score : activityLabel(result), result.pos.getMiddleBlockX(), y() + 0.5, result.pos.getMiddleBlockZ(), chunkColor.get());
                 java.util.EnumSet<Kind> shown = java.util.EnumSet.noneOf(Kind.class);
                 HashSet<String> trialLabels = null;
@@ -1100,8 +1195,9 @@ public class ChunkInsights extends Module {
         int queued = queue.size() + (active == null ? 0 : 1);
         int matching = 0;
         Result best = null;
+        Vec3 surveyCamera = current == View.SectionSurvey ? mc.gameRenderer.mainCamera().position() : null;
         for (Result result : results.values()) {
-            if (!matches(result)) continue;
+            if (surveyCamera != null ? !surveyVisible(result, surveyCamera, sectionSurveyRadius.get()) : !matches(result)) continue;
             matching++;
             if (best == null || ranksBefore(result, best, current)) best = result;
         }
@@ -1122,11 +1218,13 @@ public class ChunkInsights extends Module {
                 case Activity -> " with possible activity";
                 case Underground -> " with underground finds";
                 case Storage -> " with storage";
+                case SectionSurvey -> " with storage or spawners";
             });
             lines.add(switch (current) {
                 case Activity -> "Natural or generated features can match.";
                 case Underground -> "Most finds in one chunk: " + best.poi;
                 case Storage -> (best.partial ? "Storage found so far: " : "Most storage blocks in one chunk: ") + best.storage;
+                case SectionSurvey -> "One outline per occupied 16-block height band.";
             });
         }
 
@@ -1282,6 +1380,7 @@ public class ChunkInsights extends Module {
             case Activity -> Integer.compare(candidate.score, best.score);
             case Underground -> Integer.compare(candidate.poi, best.poi);
             case Storage -> Integer.compare(candidate.storage, best.storage);
+            case SectionSurvey -> Integer.compare(candidate.surveyed, best.surveyed);
         };
         if (comparison != 0) return comparison > 0;
         if (candidate.pos.x() != best.pos.x()) return candidate.pos.x() < best.pos.x();
@@ -1488,6 +1587,10 @@ public class ChunkInsights extends Module {
     }
 
     private List<BaseLeadClusters.Lead> currentBaseLeads() {
+        return BaseLeadClusters.strongest(currentBaseCandidates(), leadDisplayLimit.get());
+    }
+
+    private List<BaseLeadClusters.Lead> currentBaseCandidates() {
         List<BaseLeadClusters.Snapshot> snapshots = new ArrayList<>();
         for (var entry : leadCells.entrySet()) {
             Work scanned = work.get(entry.getKey());
@@ -1498,16 +1601,33 @@ public class ChunkInsights extends Module {
         return leadComputation.find(snapshots, floors);
     }
 
+    private Vec3 baseLeadOrigin() {
+        return Modules.get().isActive(Freecam.class) ? mc.gameRenderer.mainCamera().position() : mc.player.position();
+    }
+
+    private List<BaseLeadClusters.Lead> browserBaseLeads(Vec3 origin) {
+        return BaseLeadBrowser.visible(currentBaseCandidates(), leadBrowserOrder.get(), leadBrowserMinimum.get(),
+            leadBrowserGenerated.get(), origin.x, origin.y, origin.z, leadDisplayLimit.get());
+    }
+
     private void fillBaseLeads(GuiTheme theme, WTable table, int[] page, ClientLevel menuLevel) {
         if (!baseLeads.get()) { page[0] = 0; table.add(theme.label("Enable Base Leads and allow chunks to scan.")); return; }
-        var leads = currentBaseLeads();
-        table.add(theme.label("Heuristic leads; generated structures can match. Enable Cleared Areas for floors."));
+        if (mc.player == null) { page[0] = 0; table.add(theme.label("Enter a world to view base leads.")); return; }
+        var origin = baseLeadOrigin();
+        var leads = browserBaseLeads(origin);
+        table.add(theme.label("Leads use server-reported terrain. They do not confirm a base."));
+        table.row();
+        table.add(theme.label("Up to " + leadDisplayLimit.get() + " leads from loaded chunks. Refresh after changing filters."));
+        if (Modules.get().isActive(Freecam.class)) {
+            table.row();
+            table.add(theme.label("Distances are measured from the Freecam camera."));
+        }
         table.row();
         if (leadCells.values().stream().anyMatch(BaseLeadClusters.Snapshot::truncated)) {
             table.add(theme.label("Some dense chunks were sampled; leads may be incomplete."));
             table.row();
         }
-        if (leads.isEmpty()) { page[0] = 0; table.add(theme.label("No combined leads yet; scan loaded chunks and refresh.")); return; }
+        if (leads.isEmpty()) { page[0] = 0; table.add(theme.label("No leads match; scan loaded chunks or adjust the list filters.")); return; }
         int pages = (leads.size() + 4) / 5;
         page[0] = Math.min(page[0], pages - 1);
         table.add(theme.label("Page " + (page[0] + 1) + " of " + pages));
@@ -1515,9 +1635,11 @@ public class ChunkInsights extends Module {
         int start = page[0] * 5;
         for (var lead : leads.subList(start, Math.min(start + 5, leads.size()))) {
             String nearby = lead.generatedNearby() ? " | generated structure clue nearby" : "";
-            table.add(theme.label("Possible base " + lead.anchor().toShortString() + " | score " + lead.score() + nearby));
-            var save = table.add(theme.button("Save waypoint")).widget();
-            save.action = () -> saveBaseLead(lead, menuLevel);
+            int distance = (int) Math.round(Math.sqrt(BaseLeadBrowser.distanceSquared(lead, origin.x, origin.y, origin.z)));
+            table.add(theme.label("Possible base " + lead.anchor().toShortString() + " | score " + lead.score() + " | " + distance + "m" + nearby));
+            var actions = table.add(theme.horizontalList()).widget();
+            actions.add(theme.button("Copy XYZ")).widget().action = () -> copyBaseLead(lead, menuLevel);
+            actions.add(theme.button("Save waypoint")).widget().action = () -> saveBaseLead(lead, menuLevel);
             table.row();
             String evidence = java.util.Arrays.stream(BaseLeadClusters.Kind.values()).filter(lead.evidence()::contains)
                 .map(kind -> kind.name().toLowerCase(java.util.Locale.ROOT)).collect(java.util.stream.Collectors.joining(", "));
@@ -1527,12 +1649,27 @@ public class ChunkInsights extends Module {
     }
 
     private void saveBaseLead(BaseLeadClusters.Lead lead, ClientLevel menuLevel) {
-        if (!isActive() || !baseLeads.get() || menuLevel == null || level != menuLevel || mc.level != menuLevel
-            || !currentBaseLeads().contains(lead)) {
+        if (!isCurrentBaseLead(lead, menuLevel)) {
             warning("That lead changed; refresh the list.");
             return;
         }
         saveLeadWaypoint(lead.anchor(), "Possible base - combined clues");
+    }
+
+    private void copyBaseLead(BaseLeadClusters.Lead lead, ClientLevel menuLevel) {
+        if (!isCurrentBaseLead(lead, menuLevel)) {
+            warning("That lead changed; refresh the list.");
+            return;
+        }
+        BlockPos pos = lead.anchor();
+        mc.keyboardHandler.setClipboard("X " + pos.getX() + " Y " + pos.getY() + " Z " + pos.getZ()
+            + " (" + menuLevel.dimension().identifier() + ") - possible base clue");
+        info("Copied the possible base clue coordinates.");
+    }
+
+    private boolean isCurrentBaseLead(BaseLeadClusters.Lead lead, ClientLevel menuLevel) {
+        return isActive() && baseLeads.get() && menuLevel != null && level == menuLevel && mc.level == menuLevel
+            && mc.player != null && browserBaseLeads(baseLeadOrigin()).contains(lead);
     }
 
     private void saveCandidate(BaseCandidateHistory.Candidate candidate, ClientLevel menuLevel) {
@@ -1582,7 +1719,12 @@ public class ChunkInsights extends Module {
         out.append("Packet callbacks observed: ").append(packets.get()).append('\n');
     }
 
-    public enum View { Activity, Underground, Storage }
+    public enum View {
+        Activity, Underground, Storage, SectionSurvey;
+
+        @Override
+        public String toString() { return this == SectionSurvey ? "Section Survey" : name(); }
+    }
     public enum Detail { Summary, Expert }
     public enum SummaryCorner { TopRight, TopLeft, BottomRight, BottomLeft }
     public enum MarkerStyle { Atlas, Classic }

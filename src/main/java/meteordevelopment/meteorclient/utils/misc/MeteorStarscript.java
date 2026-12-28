@@ -18,6 +18,7 @@ import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.utils.PreInit;
 import meteordevelopment.meteorclient.utils.Utils;
+import meteordevelopment.meteorclient.utils.network.ConnectionLatency;
 import meteordevelopment.meteorclient.utils.player.ChatUtils;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
 import meteordevelopment.meteorclient.utils.player.PlayerUtils;
@@ -25,7 +26,6 @@ import meteordevelopment.meteorclient.utils.world.Dimension;
 import meteordevelopment.meteorclient.utils.world.TickRate;
 import net.minecraft.IdentifierException;
 import net.minecraft.SharedConstants;
-import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -81,7 +81,12 @@ public class MeteorStarscript {
         // General
         ss.set("mc_version", SharedConstants.getCurrentVersion().name());
         ss.set("fps", () -> Value.number(MinecraftAccessor.meteor$getFps()));
-        ss.set("ping", MeteorStarscript::ping);
+        ss.set("ping", () -> Value.number(Math.max(0, ConnectionLatency.read().millis())));
+        ss.set("reported_ping", MeteorStarscript::reportedPing);
+        ss.set("ping_display", () -> {
+            var ping = ConnectionLatency.read();
+            return Value.string(ping.format() + (ping.isReported() ? " (reported)" : ""));
+        });
         ss.set("time", () -> Value.string(LocalTime.now().format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))));
         ss.set("cps", () -> Value.number(CPSUtils.getCpsAverage()));
 
@@ -541,10 +546,10 @@ public class MeteorStarscript {
         return itemStack != null ? wrap(itemStack) : Value.null_();
     }
 
-    private static Value ping() {
+    private static Value reportedPing() {
         if (mc.getConnection() == null || mc.player == null) return Value.number(0);
 
-        PlayerInfo playerListEntry = mc.getConnection().getPlayerInfo(mc.player.getUUID());
+        var playerListEntry = mc.getConnection().getPlayerInfo(mc.player.getUUID());
         return Value.number(playerListEntry != null ? playerListEntry.getLatency() : 0);
     }
 

@@ -61,7 +61,6 @@ public final class AutoRtpLiveProbe {
             module.disable();
             setting("allow-multiplayer", Boolean.class, true);
             setting("start-immediately", Boolean.class, true);
-            setting("trip-limit", Integer.class, 1);
             setting("minimum-hearts", Integer.class, 0);
             setting("radius", Integer.class, 16);
             setting("stop-on-item", Boolean.class, false);
@@ -80,7 +79,9 @@ public final class AutoRtpLiveProbe {
             phase = Phase.Arrival;
             return;
         }
-        if (phase == Phase.Arrival && !module.isActive()) {
+        if (phase == Phase.Arrival && !journal.newestFirst().isEmpty()) {
+            check(module.isActive(), "a completed trip must not stop Auto RTP");
+            module.disable();
             var trips = journal.newestFirst();
             check(trips.size() == 1, "one observed server arrival must be recorded");
             var trip = trips.getFirst();
@@ -128,7 +129,7 @@ public final class AutoRtpLiveProbe {
             return;
         }
         if (phase == Phase.FinalSurvey) {
-            check(module.isActive(), "trip limit stopped before the base lead survey");
+            check(module.isActive(), "Auto RTP stopped before the base lead survey");
             if (!module.getInfoString().contains("enable Chunk Insights and Base Leads")) return;
             ChunkInsights insights = Modules.get().get(ChunkInsights.class);
             check(insights.settings.get("base-leads", Boolean.class).set(true), "could not enable base leads");
@@ -137,7 +138,9 @@ public final class AutoRtpLiveProbe {
             phase = Phase.SurveyComplete;
             return;
         }
-        if (phase == Phase.SurveyComplete && !module.isActive()) {
+        if (phase == Phase.SurveyComplete && Boolean.TRUE.equals(readField("surveyReady"))) {
+            check(module.isActive(), "Auto RTP must continue after the survey completes");
+            module.disable();
             Modules.get().get(ChunkInsights.class).disable();
             setting("stop-on-base-lead", Boolean.class, false);
             module.enable();

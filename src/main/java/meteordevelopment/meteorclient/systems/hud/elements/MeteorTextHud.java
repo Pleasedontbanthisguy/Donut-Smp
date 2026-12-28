@@ -11,6 +11,9 @@ import meteordevelopment.meteorclient.systems.hud.HudElementInfo;
 public class MeteorTextHud {
     public static final HudElementInfo<TextHud> INFO = new HudElementInfo<>(Hud.GROUP, "text", "Displays arbitrary text with Starscript.", MeteorTextHud::create);
 
+    static final String LEGACY_PING_TEXT = "Ping: #1{ping}";
+    static final String PING_TEXT = "Ping: #1{ping_display}";
+
     public static final HudElementInfo<TextHud>.Preset FPS;
     public static final HudElementInfo<TextHud>.Preset TPS;
     public static final HudElementInfo<TextHud>.Preset PING;
@@ -37,7 +40,7 @@ public class MeteorTextHud {
         addPreset("Empty", null);
         FPS = addPreset("FPS", "FPS: #1{fps}", 0);
         TPS = addPreset("TPS", "TPS: #1{round(server.tps, 1)}");
-        PING = addPreset("Ping", "Ping: #1{ping}");
+        PING = addPreset("Ping", PING_TEXT);
         SPEED = addPreset("Speed", "Speed: #1{round(player.speed, 1)}", 0);
         GAME_MODE = addPreset("Game mode", "Game mode: #1{player.gamemode}", 0);
         DURABILITY = addPreset("Durability", "Durability: #1{player.hand_or_offhand.durability}");

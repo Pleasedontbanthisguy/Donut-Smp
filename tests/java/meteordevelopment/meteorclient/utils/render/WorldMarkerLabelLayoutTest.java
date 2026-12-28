@@ -28,6 +28,14 @@ public final class WorldMarkerLabelLayoutTest {
         check(compact != null && next != null && third != null && overflow == null, "crowded compact labels should not overlap or wander");
         check(!compact.overlaps(next) && !next.overlaps(third) && !compact.overlaps(third), "compact labels overlap");
         layout.clear();
+        layout.reserve(0, 0, 200, 70);
+        check(layout.tryPlaceNear(100, 70, 120, 20, 200, 100, 0, 0) == null, "default placement stays above its anchor");
+        var below = layout.tryPlaceNear(100, 70, 120, 20, 200, 100, 0, 0, true);
+        check(below != null && below.top() > 70 && below.bottom() <= 100, "optional placement uses clear space below the anchor");
+        layout.clear();
+        layout.reserve(0, 0, 200, 100);
+        check(layout.tryPlaceNear(100, 70, 120, 20, 200, 100, 0, 0, true) == null, "below placement respects reservations and screen bounds");
+        layout.clear();
         check(layout.tryPlaceNear(100, 70, 120, 20, 200, 100, 0, 0).equals(compact), "compact layout did not reset");
         layout.clear();
         layout.reserve(0, 0, 200, 80);

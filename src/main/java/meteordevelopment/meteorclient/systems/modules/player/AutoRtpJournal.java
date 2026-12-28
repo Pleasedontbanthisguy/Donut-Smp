@@ -12,7 +12,7 @@ import java.util.List;
 
 /** A bounded history for one activation; callers guard its server and dimension context. */
 final class AutoRtpJournal {
-    record Trip(int number, BlockPos origin, BlockPos destination) {
+    record Trip(long number, BlockPos origin, BlockPos destination) {
         Trip {
             if (number < 1 || origin == null || destination == null) throw new IllegalArgumentException("Invalid trip");
             origin = origin.immutable();

@@ -10,6 +10,7 @@ import meteordevelopment.meteorclient.events.game.GameLeftEvent;
 import meteordevelopment.meteorclient.events.meteor.KeyInputEvent;
 import meteordevelopment.meteorclient.events.meteor.MouseClickEvent;
 import meteordevelopment.meteorclient.events.packets.ServerBlockActionEvent;
+import meteordevelopment.meteorclient.events.packets.ServerBlockChangesEvent;
 import meteordevelopment.meteorclient.events.packets.ServerStorageDataEvent;
 import meteordevelopment.meteorclient.events.render.Render2DEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
@@ -54,6 +55,9 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import net.minecraft.util.Mth;
 import net.minecraft.util.profiling.Profiler;
 import net.minecraft.world.entity.Display;
@@ -160,6 +164,10 @@ public class StorageESP extends Module {
         .name("group-minimum-blocks").description("Minimum observed block count for a group.")
         .defaultValue(3).range(2, 32).sliderRange(2, 32).visible(storageGroups::get)
         .onChanged(_ -> clearStorageGroups()).build());
+
+    private final Setting<StorageGroupBrowser.Order> groupBrowserOrder = sgClusters.add(new EnumSetting.Builder<StorageGroupBrowser.Order>()
+        .name("group-browser-order").description("Order observed groups by distance or number of storage blocks; refresh the groups list after changing.")
+        .defaultValue(StorageGroupBrowser.Order.Nearest).visible(storageGroups::get).build());
 
     private final Setting<SettingColor> groupColor = sgClusters.add(new ColorSetting.Builder()
         .name("group-color").description("Color of observed storage group labels.")
@@ -353,6 +361,26 @@ public class StorageESP extends Module {
         .description("Show the type and distance of nearby visible storage markers.")
         .defaultValue(false).onChanged(enabled -> { if (!enabled) clearLiveLabels(); }).build());
 
+    private final Setting<Boolean> groupOverlappingLabels = sgGeneral.add(new BoolSetting.Builder()
+        .name("group-overlapping-labels")
+        .description("Group overlapping storage labels on screen, with a count. Storage markers remain separate.")
+        .defaultValue(true).build());
+
+    private final Setting<Boolean> highContrastLabels = sgGeneral.add(new BoolSetting.Builder()
+        .name("high-contrast-labels")
+        .description("Use the client's font and white text for live storage and group labels.")
+        .defaultValue(false).visible(() -> showLiveLabels.get() || storageGroups.get()).build());
+
+    private final Setting<Boolean> labelBackground = sgGeneral.add(new BoolSetting.Builder()
+        .name("label-background")
+        .description("Draw dark panels behind storage labels instead of outlined text.")
+        .defaultValue(false).build());
+
+    private final Setting<Boolean> labelVerticalOffset = sgGeneral.add(new BoolSetting.Builder()
+        .name("label-vertical-offset")
+        .description("Show how many blocks a known storage block or group center is above or below your feet.")
+        .defaultValue(false).visible(() -> showLiveLabels.get() || storageGroups.get()).build());
+
     private final Setting<Integer> liveLabelLimit = sgGeneral.add(new IntSetting.Builder()
         .name("live-label-limit")
         .description("Maximum nearby storage labels; crowded labels may be hidden.")
@@ -386,6 +414,16 @@ public class StorageESP extends Module {
         .build()
     );
 
+    private final Setting<Boolean> deepStorageOnly = sgGeneral.add(new BoolSetting.Builder()
+        .name("deep-storage-only")
+        .description("Limit storage block markers and storage groups to Max Storage Y and below.")
+        .defaultValue(false).onChanged(_ -> clearStorageGroups()).build());
+
+    private final Setting<Integer> maxStorageY = sgGeneral.add(new IntSetting.Builder()
+        .name("max-storage-y").description("Highest block Y to show in Deep Storage Only mode, including this Y.")
+        .defaultValue(0).range(-2048, 2047).sliderRange(-64, 128).visible(deepStorageOnly::get)
+        .onChanged(_ -> { if (deepStorageOnly.get()) clearStorageGroups(); }).build());
+
     private final Setting<Boolean> blockStateFallback = sgGeneral.add(new BoolSetting.Builder()
         .name("block-state-fallback")
         .description("Scans received block states over successive ticks, sharing work with Chunk Insights, to find storage when its block entity is missing.")
@@ -410,11 +448,17 @@ public class StorageESP extends Module {
 
     private final Setting<Boolean> packetReportMarkers = sgGeneral.add(new BoolSetting.Builder()
         .name("packet-report-markers")
-        .description("Show recent server-reported storage data and lid events, even if a block entity is unavailable. Keeps the latest 256 positions.")
+        .description("Show recent server reports about storage. These are unverified observations, even if repeated. Keeps the latest 256 positions.")
         .defaultValue(false)
         .onChanged(enabled -> { if (!enabled) clearPacketReports(); })
         .build()
     );
+
+    private final Setting<Boolean> unloadedBlockReports = sgGeneral.add(new BoolSetting.Builder()
+        .name("unloaded-storage-updates")
+        .description("Mark storage block states reported outside loaded chunks. Reports can become stale and do not reveal inventory contents.")
+        .defaultValue(false).visible(packetReportMarkers::get)
+        .onChanged(enabled -> { if (!enabled) packetReports.clearBlockStates(); }).build());
 
     private final Setting<Boolean> compactPacketLabels = sgGeneral.add(new BoolSetting.Builder()
         .name("compact-packet-labels")
@@ -614,6 +658,8 @@ public class StorageESP extends Module {
     private final Color lineColor = new Color(0, 0, 0, 0);
     private final Color sideColor = new Color(0, 0, 0, 0);
     private int count;
+    private int blockStateFallbackCount;
+    private ClientLevel lastRenderLevel;
 
     private final MeshBuilder mesh;
     private final MeshBuilderVertexConsumerProvider vertexConsumerProvider;
@@ -655,6 +701,7 @@ public class StorageESP extends Module {
 
     @Override
     public void onDeactivate() {
+        lastRenderLevel = null;
         resetStorageScan();
         clearPacketReports();
         clearReceipt();
@@ -666,6 +713,7 @@ public class StorageESP extends Module {
 
     @EventHandler
     private void onGameLeft(GameLeftEvent event) {
+        lastRenderLevel = null;
         openedStorage.clear();
         resetStorageScan();
         clearPacketReports();
@@ -677,6 +725,28 @@ public class StorageESP extends Module {
     }
 
     public boolean wantsPacketReports() { return isActive() && packetReportMarkers.get(); }
+
+    /** Records only positions and types whose received block state contradicts their chunk record. */
+    public void observeChunkStorage(ClientboundLevelChunkWithLightPacket packet, LevelChunk chunk) {
+        if (!wantsPacketReports() || mc.level == null || packet.x() != chunk.getPos().x() || packet.z() != chunk.getPos().z()
+            || mc.level.getChunkSource().getChunk(packet.x(), packet.z(), ChunkStatus.FULL, false) != chunk) return;
+        syncPacketLevel();
+        long now = reportTime();
+        int[] added = { 0 };
+        packet.chunkData().forEachBlockEntityTag(packet.x(), packet.z(), (pos, type, ignored) -> {
+            if (added[0] >= StoragePacketReports.CAPACITY || type == null || storageColor(type) == null
+                || pos.getY() < mc.level.getMinY() || pos.getY() > mc.level.getMaxY()
+                || type.isValid(chunk.getBlockState(pos))) return;
+            packetReports.add(pos, type, "Server-reported " + packetTypeName(type) + " (chunk state differs)", now);
+            added[0]++;
+        });
+    }
+
+    public boolean wantsUnloadedBlockReports() { return wantsPacketReports() && unloadedBlockReports.get(); }
+
+    public boolean watchesStorageBlockUpdates() {
+        return wantsPacketReports() && (unloadedBlockReports.get() || !packetReports.reports().isEmpty());
+    }
 
     public boolean wantsStorageSightings() { return isActive() && storageSightings.get(); }
 
@@ -775,6 +845,25 @@ public class StorageESP extends Module {
         packetReports.add(packet.getPos(), type, StoragePacketReports.activityLabel(packetTypeName(type), packet.getB1()), reportTime());
     }
 
+    @EventHandler
+    private void onServerBlockChanges(ServerBlockChangesEvent event) {
+        if (!watchesStorageBlockUpdates() || mc.level == null) return;
+        syncPacketLevel();
+        switch (event.packet()) {
+            case ClientboundBlockUpdatePacket packet -> observeReportedState(packet.getPos(), packet.getBlockState());
+            case ClientboundSectionBlocksUpdatePacket packet -> packet.runUpdates(this::observeReportedState);
+            default -> {}
+        }
+    }
+
+    private void observeReportedState(BlockPos pos, BlockState state) {
+        BlockEntityType<?> type = StorageBlockStates.type(state);
+        boolean selected = storageColor(type) != null;
+        boolean unloaded = unloadedBlockReports.get() && !mc.level.getChunkSource().hasChunk(pos.getX() >> 4, pos.getZ() >> 4);
+        String label = type == null ? "" : "Server-reported " + packetTypeName(type) + " block state (chunk unloaded at receipt)";
+        packetReports.observeBlockState(pos, type, selected, unloaded, label, reportTime());
+    }
+
     private void resetStorageScan() {
         blockStates.clear();
         scanLevel = null;
@@ -791,6 +880,10 @@ public class StorageESP extends Module {
     @EventHandler
     private void onChunkData(ChunkDataEvent event) {
         if (mc.level == null) return;
+        if (wantsPacketReports()) {
+            syncPacketLevel();
+            packetReports.reconcileChunk(event.chunk().getPos(), pos -> StorageBlockStates.type(event.chunk().getBlockState(pos)));
+        }
         if (storageSightings.get()) {
             syncSightings();
             sightings.onChunkLoaded(event.chunk().getPos());
@@ -875,7 +968,12 @@ public class StorageESP extends Module {
     }
 
     private int storageGroupFilter() {
-        return Objects.hash(storageBlocks.get(), shelves.get(), hideOpened.get(), blockStateFallback.get(), groupRadius.get(), groupMinimum.get());
+        return Objects.hash(storageBlocks.get(), shelves.get(), hideOpened.get(), blockStateFallback.get(),
+            groupRadius.get(), groupMinimum.get(), storageCeiling());
+    }
+
+    private int storageCeiling() {
+        return deepStorageOnly.get() ? maxStorageY.get() : Integer.MAX_VALUE;
     }
 
     private Set<BlockPos> openedBlocks() {
@@ -954,8 +1052,13 @@ public class StorageESP extends Module {
         var type = validEntity ? entity.getType() : StorageBlockStates.type(state);
         StorageMarkerReceipt.Status status;
         if (type == null) status = StorageMarkerReceipt.Status.Changed;
-        else if ((validEntity ? liveStorageColor(entity, state) : storageColor(type)) == null) status = StorageMarkerReceipt.Status.Filtered;
-        else if (hideOpened.get() && openedBlocks().contains(pos)) status = StorageMarkerReceipt.Status.HiddenOpened;
+        else if (pos.getY() > storageCeiling()) status = StorageMarkerReceipt.Status.AboveHeightLimit;
+        else if ((validEntity ? liveStorageColor(entity, state) : storageColor(type)) == null) {
+            status = StorageMarkerReceipt.Status.Filtered;
+        } else if (hideOpened.get() && openedBlocks().contains(pos)) status = StorageMarkerReceipt.Status.HiddenOpened;
+        else if (!withinHighlightRange(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5)) status = StorageMarkerReceipt.Status.OutOfRange;
+        else if (StorageFade.alpha(mc.gameRenderer.mainCamera().position(), pos.getX() + 0.5,
+            pos.getY() + 0.5, pos.getZ() + 0.5, fadeDistance.get()) == 0) status = StorageMarkerReceipt.Status.Faded;
         else if (validEntity) status = StorageMarkerReceipt.Status.BlockEntity;
         else if (!blockStateFallback.get()) status = StorageMarkerReceipt.Status.FallbackOff;
         else if (blockStates.positions(chunk).contains(pos)) status = StorageMarkerReceipt.Status.BlockState;
@@ -1057,9 +1160,28 @@ public class StorageESP extends Module {
         return revision;
     }
 
+    private void useReadableMarkers() {
+        mode.set(Mode.Box);
+        showLiveLabels.set(true);
+        highContrastLabels.set(true);
+        labelVerticalOffset.set(true);
+    }
+
+    private void focusDeepStorage() {
+        useReadableMarkers();
+        deepStorageOnly.set(true);
+        blockStateFallback.set(true);
+        storageGroups.set(true);
+        highlightRange.set(0);
+        liveLabelRange.set(0);
+    }
+
     @Override
     public WWidget getWidget(GuiTheme theme) {
         WVerticalList list = theme.verticalList();
+
+        list.add(theme.button("Readable Storage Markers")).expandX().widget().action = this::useReadableMarkers;
+        list.add(theme.button("Focus on Deep Storage")).expandX().widget().action = this::focusDeepStorage;
 
         // Button to Clear Interacted Blocks
         WButton clear = list.add(theme.button("Clear Rendering Cache")).expandX().widget();
@@ -1562,7 +1684,7 @@ public class StorageESP extends Module {
         }
         ClientLevel observedLevel = mc.level;
         Vec3 origin = mc.player.position();
-        var entries = StorageGroupBrowser.nearest(clusterGroups, origin.x, origin.y, origin.z);
+        var entries = StorageGroupBrowser.order(clusterGroups, origin.x, origin.y, origin.z, groupBrowserOrder.get());
         var current = StorageSightingBrowser.page(entries, page[0], 5);
         page[0] = current.index();
         table.add(theme.label((clusterResultTruncated ? "Partial scan · " : "") + current.total()
@@ -1788,8 +1910,11 @@ public class StorageESP extends Module {
         }
         beginReceiptSelection();
         count = 0;
+        blockStateFallbackCount = 0;
+        lastRenderLevel = mc.level;
         var interactedBlocks = openedBlocks();
         var chunks = mc.level.getChunkSource();
+        int ceiling = storageCeiling();
 
         for (var chunkAccess : Utils.chunks()) {
             if (!(chunkAccess instanceof LevelChunk chunk)) continue;
@@ -1801,14 +1926,18 @@ public class StorageESP extends Module {
             for (BlockEntity blockEntity : blockEntities.values()) {
                 if (blockEntity.isRemoved()) continue;
                 BlockPos pos = blockEntity.getBlockPos();
+                boolean included = pos.getY() <= ceiling;
+                if (!included && itemCapture == null) continue;
                 BlockState state = chunk.getBlockState(pos);
                 if (!blockEntity.getType().isValid(state)) continue;
                 if (itemCapture != null) selectReceivedBlockSource(itemSources, blockEntity);
+                if (!included) continue;
                 renderStorageBlock(event, pos, state, blockEntity, liveStorageColor(blockEntity, state), interactedBlocks);
             }
 
             if (!blockStateFallback.get() || scanLevel != mc.level) continue;
             for (BlockPos pos : blockStates.positions(chunk)) {
+                if (pos.getY() > ceiling) continue;
                 BlockState state = chunk.getBlockState(pos);
                 BlockEntityType<?> type = StorageBlockStates.type(state);
                 BlockEntity blockEntity = blockEntities.get(pos);
@@ -1920,7 +2049,8 @@ public class StorageESP extends Module {
             syncPacketLevel();
             packetReports.expire(reportTime(), packetReportSeconds.get() * 1000L);
             for (StoragePacketReports.Report report : packetReports.reports()) {
-                if (storageColor(report.type()) == null || (hideOpened.get() && interactedBlocks.contains(report.pos()))) continue;
+                if (report.pos().getY() > ceiling || storageColor(report.type()) == null
+                    || (hideOpened.get() && interactedBlocks.contains(report.pos()))) continue;
                 BlockPos pos = report.pos();
                 AABB box = new AABB(pos.getX() - 0.03, pos.getY() - 0.03, pos.getZ() - 0.03, pos.getX() + 1.03, pos.getY() + 1.03, pos.getZ() + 1.03);
                 event.renderer.box(box, packetReportColor.get(), packetReportColor.get(), ShapeMode.Lines, 0);
@@ -1952,8 +2082,8 @@ public class StorageESP extends Module {
 
     private boolean showSighting(StorageSightings.Sighting sighting, Set<BlockPos> interactedBlocks) {
         BlockPos pos = sighting.pos();
-        return storageColor(sighting.type()) != null && (!hideOpened.get() || !interactedBlocks.contains(pos))
-            && loadedChunkAt(pos) == null;
+        return pos.getY() <= storageCeiling() && storageColor(sighting.type()) != null
+            && (!hideOpened.get() || !interactedBlocks.contains(pos)) && loadedChunkAt(pos) == null;
     }
 
     private void drawSighting(Render3DEvent event, BlockPos pos) {
@@ -1993,7 +2123,7 @@ public class StorageESP extends Module {
         if (sightings.newestFirst().isEmpty()) return;
         sightingLayout.clear();
         WorldMarkerHudSpace.reserve(sightingLayout, event.graphics);
-        sightingLabels.begin(event.graphics);
+        sightingLabels.begin(event.graphics, false, groupOverlappingLabels.get(), labelBackground.get());
         var interactedBlocks = openedBlocks();
         long now = System.nanoTime();
         for (var sighting : sightings.newestFirst()) {
@@ -2002,7 +2132,8 @@ public class StorageESP extends Module {
             long age = Math.max(0, now - sighting.seenAtNanos()) / 1_000_000_000L;
             String text = "Last seen: " + packetTypeName(sighting.type()) + " (" + age + "s)";
             sightingLabelPos.set(pos.getX() + 0.5, pos.getY() + 1.15, pos.getZ() + 0.5);
-            sightingLabels.add(sightingLabelPos, text, sightingColor.get(), sightingLayout, false);
+            sightingLabels.addGrouped(sightingLabelPos, text, null, sightingColor.get(), sightingLayout, false, 1,
+                "last-seen storage:" + packetTypeName(sighting.type()));
         }
         sightingLabels.end(event.graphics);
     }
@@ -2018,15 +2149,17 @@ public class StorageESP extends Module {
         boolean compact = compactPacketLabels.get();
         if (compact) {
             WorldMarkerHudSpace.reserve(packetLabelLayout, event.graphics);
-            packetLabelBatch.begin(event.graphics);
+            packetLabelBatch.begin(event.graphics, false, false, labelBackground.get());
         }
 
         var reports = compact ? packetReports.newestFirst() : packetReports.reports();
+        int ceiling = storageCeiling();
         for (StoragePacketReports.Report report : reports) {
-            if (storageColor(report.type()) == null || (hideOpened.get() && interactedBlocks.contains(report.pos()))) continue;
+            if (report.pos().getY() > ceiling || storageColor(report.type()) == null
+                || (hideOpened.get() && interactedBlocks.contains(report.pos()))) continue;
             packetLabelPos.set(report.pos().getX() + 0.5, report.pos().getY() + 1.05, report.pos().getZ() + 0.5);
             if (compact) packetLabelBatch.add(packetLabelPos, report.label(), packetReportColor.get(), packetLabelLayout, false);
-            else WorldMarkerLabel.draw(event.graphics, packetLabelPos, report.label(), packetReportColor.get(), packetLabelLayout);
+            else WorldMarkerLabel.draw(event.graphics, packetLabelPos, report.label(), packetReportColor.get(), packetLabelLayout, labelBackground.get());
         }
 
         if (compact) packetLabelBatch.end(event.graphics, true);
@@ -2065,7 +2198,7 @@ public class StorageESP extends Module {
         liveLabelLayout.clear();
         labeledItemPositions.clear();
         WorldMarkerHudSpace.reserve(liveLabelLayout, event.graphics);
-        liveLabelBatch.begin(event.graphics);
+        liveLabelBatch.begin(event.graphics, highContrastLabels.get(), groupOverlappingLabels.get(), labelBackground.get());
         if (!matches.isEmpty()) {
             var snapshot = itemFinderSnapshot;
             long now = System.nanoTime();
@@ -2080,11 +2213,15 @@ public class StorageESP extends Module {
                 if (liveLabelBatch.size() > before) labeledItemPositions.put(pos, marker.source());
             }
         }
+        int playerY = mc.player.blockPosition().getY();
+        boolean verticalOffset = labelVerticalOffset.get();
         for (var label : labels) {
             if (StorageLiveLabels.sameSource(label, labeledItemPositions.get(label.blockPos()))) continue;
             liveLabelPos.set(label.x(), label.y(), label.z());
-            liveLabelBatch.add(liveLabelPos, StorageLiveLabels.text(label), StorageLiveLabels.compactText(label),
-                new Color(label.color()), liveLabelLayout, false);
+            String compact = verticalOffset ? StorageLiveLabels.compactText(label, playerY) : StorageLiveLabels.compactText(label);
+            liveLabelBatch.addGrouped(liveLabelPos, StorageLiveLabels.withDetail(label, compact), compact,
+                new Color(label.color()), liveLabelLayout, false, 1,
+                label.blockPos() == null ? null : "live storage:" + label.name() + ":" + label.color());
         }
         liveLabelBatch.end(event.graphics, true);
     }
@@ -2096,17 +2233,20 @@ public class StorageESP extends Module {
         if (age > CLUSTER_MAX_AGE_NANOS) return;
         clusterLayout.clear();
         WorldMarkerHudSpace.reserve(clusterLayout, event.graphics);
-        clusterLabels.begin(event.graphics);
+        clusterLabels.begin(event.graphics, highContrastLabels.get(), false, labelBackground.get());
+        int playerY = mc.player.blockPosition().getY();
+        boolean verticalOffset = labelVerticalOffset.get();
         int visible = 0;
         for (var group : clusterGroups) {
             clusterProjection.set(group.x(), group.y() + 0.75, group.z());
             if (!NametagUtils.to2D(clusterProjection, 1, false) || !Double.isFinite(clusterProjection.x) || !Double.isFinite(clusterProjection.y)
                 || clusterProjection.x < 0 || clusterProjection.y < 0 || clusterProjection.x > mc.getWindow().getWidth()
                 || clusterProjection.y > mc.getWindow().getHeight()) continue;
-            String text = (clusterResultTruncated ? "Partial storage group: " : "Storage group: ")
-                + group.blocks() + " blocks · seen " + age / 1_000_000_000L + "s ago";
+            String compact = (clusterResultTruncated ? "Partial storage group: " : "Storage group: ") + group.blocks() + " blocks";
+            if (verticalOffset) compact += " · " + StorageLiveLabels.verticalOffset((int) Math.floor(group.y()), playerY);
+            String text = compact + " · seen " + age / 1_000_000_000L + "s ago";
             clusterLabelPos.set(group.x(), group.y() + 0.75, group.z());
-            clusterLabels.add(clusterLabelPos, text, groupColor.get(), clusterLayout, false);
+            clusterLabels.add(clusterLabelPos, text, compact, groupColor.get(), clusterLayout, false);
             if (++visible == 16) break;
         }
         clusterLabels.end(event.graphics, true);
@@ -2218,6 +2358,7 @@ public class StorageESP extends Module {
             }
         }
         count++;
+        if (blockEntity == null) blockStateFallbackCount++;
     }
 
     private boolean prepareColors(Color color, double x, double y, double z) {
@@ -2293,7 +2434,8 @@ public class StorageESP extends Module {
             .append(" | hide opened: ").append(hideOpened.get()).append('\n');
         out.append("Live highlights: range ").append(highlightRange.get()).append(" (0 means unlimited)")
             .append(" | fit outline: ").append(fitBlockOutline.get())
-            .append(" | modded containers: ").append(includeModdedContainers.get()).append('\n');
+            .append(" | modded containers: ").append(includeModdedContainers.get())
+            .append(" | storage Y: ").append(deepStorageOnly.get() ? "at or below " + maxStorageY.get() : "all heights").append('\n');
         out.append("Labels: ").append(showLiveLabels.get()).append(" | limit: ").append(liveLabelLimit.get())
             .append(" | range: ").append(liveLabelRange.get()).append(" (0 means unlimited)\n");
         out.append("Individual beams: ").append(individualBeams.get()).append(" | limit: ").append(individualBeamLimit.get())
@@ -2318,6 +2460,11 @@ public class StorageESP extends Module {
         if (isActive()) {
             out.append("Last render count: ").append(count).append(" | fallback scan belongs to current world: ")
                 .append(scanLevel == mc.level).append(" | seed pending: ").append(seedStorageScan).append('\n');
+            if (lastRenderLevel == mc.level) out.append("Last render from block states without block entities: ")
+                .append(blockStateFallbackCount).append('\n');
+            if (receiptLevel == mc.level && receipt.current() != null) {
+                out.append("Pinned marker: ").append(receipt.current().status().label).append('\n');
+            }
             if (scanLevel == mc.level) out.append("Fallback index completed/pending chunks: ")
                 .append(blockStates.completedChunkCount()).append('/').append(blockStates.pendingChunkCount()).append('\n');
             if (storageGroups.get() && clusterLevel == mc.level) out.append("Group results: ").append(clusterGroups.size())

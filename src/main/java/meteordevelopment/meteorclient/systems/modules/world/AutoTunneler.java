@@ -7,11 +7,13 @@ import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.gui.GuiTheme;
 import meteordevelopment.meteorclient.gui.widgets.WWidget;
+import meteordevelopment.meteorclient.mixin.ClientPacketListenerAccessor;
 import meteordevelopment.meteorclient.mixin.MultiPlayerGameModeAccessor;
 import meteordevelopment.meteorclient.mixininterface.IMultiPlayerGameMode;
 import meteordevelopment.meteorclient.pathing.PathManagers;
 import meteordevelopment.meteorclient.renderer.ShapeMode;
 import meteordevelopment.meteorclient.settings.BoolSetting;
+import meteordevelopment.meteorclient.settings.EnumSetting;
 import meteordevelopment.meteorclient.settings.IntSetting;
 import meteordevelopment.meteorclient.settings.Setting;
 import meteordevelopment.meteorclient.systems.modules.Categories;
@@ -25,6 +27,8 @@ import meteordevelopment.meteorclient.systems.modules.player.AutoRtp;
 import meteordevelopment.meteorclient.systems.modules.player.SpeedMine;
 import meteordevelopment.meteorclient.systems.modules.render.Freecam;
 import meteordevelopment.meteorclient.systems.modules.render.RaidView;
+import meteordevelopment.meteorclient.systems.modules.world.TunnelCost.Heading;
+import meteordevelopment.meteorclient.systems.modules.world.TunnelCost.Preference;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.orbit.EventHandler;
 import meteordevelopment.orbit.EventPriority;
@@ -41,16 +45,19 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.item.FallingBlockEntity;
 import net.minecraft.world.entity.player.Input;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.FallingBlock;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import org.jspecify.annotations.Nullable;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
@@ -65,6 +72,7 @@ public final class AutoTunneler extends Module {
     private static final int MOVE_TIMEOUT = 100;
     private static final int MINE_TIMEOUT = 400;
     private static final int STALL_TICKS = 80;
+    private static final int RAID_USE_SETTLE_TICKS = 5;
     private static final double CENTER_TOLERANCE = 0.13;
     private static final Color PREVIEW_CLEAR = new Color(86, 220, 168, 225);
     private static final Color PREVIEW_DIG = new Color(255, 195, 83, 225);
@@ -77,7 +85,14 @@ public final class AutoTunneler extends Module {
         .defaultValue(0).range(0, 256).sliderRange(0, 128).onChanged(this::lengthChanged).build());
     private final Setting<Integer> width = settings.getDefaultGroup().add(new IntSetting.Builder()
         .name("detour-width").description("Maximum sideways distance from the original line. Zero stops at the first hazard.")
-        .defaultValue(3).range(0, 4).sliderRange(0, 4).build());
+        .defaultValue(3).range(0, TunnelRoute.MAX_WIDTH).sliderRange(0, TunnelRoute.MAX_WIDTH).build());
+    private final Setting<Integer> detourLookAhead = settings.getDefaultGroup().add(new IntSetting.Builder()
+        .name("detour-look-ahead").description("How far ahead to look for a safe return to the original line. Takes effect on the next run.")
+        .defaultValue(TunnelRoute.DEFAULT_LOOK_AHEAD).range(8, TunnelRoute.MAX_LOOK_AHEAD)
+        .sliderRange(8, TunnelRoute.MAX_LOOK_AHEAD).visible(() -> width.get() > 0).build());
+    private final Setting<Preference> detourPreference = settings.getDefaultGroup().add(new EnumSetting.Builder<Preference>()
+        .name("detour-preference").description("Fastest estimates time to walk, turn, and mine with your held tool. Shortest uses the fewest steps.")
+        .defaultValue(Preference.Fastest).visible(() -> width.get() > 0).build());
     private final Setting<Integer> turnSpeed = settings.getDefaultGroup().add(new IntSetting.Builder()
         .name("turn-speed").description("Maximum aim change in degrees per tick while tunneling.")
         .defaultValue(12).range(1, 45).sliderRange(1, 30).build());
@@ -90,6 +105,10 @@ public final class AutoTunneler extends Module {
     private final Setting<Boolean> previewOnly = settings.getDefaultGroup().add(new BoolSetting.Builder()
         .name("preview-only").description("Show the nearby route without mining or moving. Takes effect the next time you enable the module.")
         .defaultValue(false).build());
+    private final Setting<Integer> previewDistance = settings.getDefaultGroup().add(new IntSetting.Builder()
+        .name("preview-distance").description("Maximum distance ahead to draw a route through terrain already loaded in the client.")
+        .defaultValue(TunnelPreview.DEFAULT_DISPLAY_DISTANCE).range(1, TunnelPreview.MAX_DISPLAY_DISTANCE)
+        .sliderRange(1, TunnelPreview.MAX_DISPLAY_DISTANCE).visible(previewOnly::get).build());
     private final Setting<Boolean> allowMultiplayer = settings.getDefaultGroup().add(new BoolSetting.Builder()
         .name("allow-multiplayer").description("Use the tunneler on servers that allow mining automation. Waits for server confirmation before advancing.")
         .defaultValue(false).build());
@@ -123,17 +142,18 @@ public final class AutoTunneler extends Module {
     private BlockPos origin, walkTo, mineAt, ownedBreak, pausedAt, wallColumn;
     private Direction forward, side;
     private TunnelRoute.Step reached, next;
-    private int limit, detourWidth, stepTicks, mineTicks;
+    private int limit, detourWidth, lookAhead, stepTicks, mineTicks;
     private float health;
     private String status;
     private boolean previewing;
     private BlockHitResult pendingRaidUse;
     private int pendingRaidUseTicks;
+    private int raidUseSettleTicks;
     private int previewTicks;
     private TunnelPreview.Survey preview;
 
     public AutoTunneler() {
-        super(Categories.World, "auto-tunneler", "Mines a level 1×2 tunnel with short hazard detours and optional multiplayer support.");
+        super(Categories.World, "auto-tunneler", "Mines a level 1×2 tunnel with hazard detours and optional multiplayer support.");
     }
 
     private void lengthChanged(int value) {
@@ -171,6 +191,7 @@ public final class AutoTunneler extends Module {
         chunkWait.clear();
         pendingRaidUse = null;
         pendingRaidUseTicks = 0;
+        raidUseSettleTicks = 0;
         status = null;
         previewing = false;
         preview = null;
@@ -192,6 +213,8 @@ public final class AutoTunneler extends Module {
         var controls = theme.verticalList();
         controls.add(theme.label("Preview: green clear, gold dig, blue detour"));
         controls.add(theme.label("Red hazard, purple diamond pause"));
+        controls.add(theme.label("Preview time estimates walking, turning, and digging."));
+        controls.add(theme.button("Show Terrain Limits")).widget().action = this::showTerrainLimits;
         var copyStop = controls.add(theme.button("Copy Last Stop")).widget();
         copyStop.action = () -> {
             String message = lastStop.message(mc.level);
@@ -235,6 +258,19 @@ public final class AutoTunneler extends Module {
         return controls;
     }
 
+    private void showTerrainLimits() {
+        var listener = mc.getConnection();
+        if (listener == null || mc.level == null) {
+            info("Join a world to see its terrain limits.");
+            return;
+        }
+        int view = ((ClientPacketListenerAccessor) listener).meteor$getServerChunkRadius();
+        int simulation = mc.level.getServerSimulationDistance();
+        info("Server view: %s chunks. Server simulation: %s chunks. Client render: %s chunks.",
+            view, simulation, mc.options.getEffectiveRenderDistance());
+        info("Distances are settings. Auto Tunneler checks which chunks actually exist in the client cache.");
+    }
+
     /** Includes only bounded local trace data; no packet contents or positions are retained. */
     public void appendTroubleshootingReport(StringBuilder out) {
         if (mc.level == null || traceWorld.get() != mc.level) {
@@ -268,13 +304,18 @@ public final class AutoTunneler extends Module {
         status = "Ready";
         if (mc.gui.screen() != null || mc.isPaused()) {
             if (origin != null && !sessionSafe()) return;
+            raidUseSettleTicks = 0;
             cancelMining();
             trace.transition(TunnelTrace.Kind.SCREEN_PAUSE);
             status = "Paused: screen open";
             return;
         }
-        if (raidCamera() && mc.options.keyUse.isDown()) {
+        boolean raidCamera = raidCamera();
+        if (!raidCamera) raidUseSettleTicks = 0;
+        // Keep the body still while a short click is replayed and its screen can arrive.
+        if (raidCamera && (mc.options.keyUse.isDown() || pendingRaidUse != null || raidUseSettleTicks > 0)) {
             if (origin != null && !sessionSafe()) return;
+            if (raidUseSettleTicks > 0) raidUseSettleTicks--;
             cancelMining();
             trace.transition(TunnelTrace.Kind.USE_PAUSE);
             status = "Paused: using item";
@@ -305,6 +346,7 @@ public final class AutoTunneler extends Module {
             reached = next = new TunnelRoute.Step(0, 0);
             limit = length.get();
             detourWidth = width.get();
+            lookAhead = detourLookAhead.get();
             mineTicks = stepTicks = 0;
             health = currentHealth;
         }
@@ -353,22 +395,7 @@ public final class AutoTunneler extends Module {
                 else if (ahead == Check.Unloaded) {
                     waitForChunk(position(straight));
                     return;
-                } else {
-                    boolean[] unloaded = {false};
-                    detour.addAll(TunnelRoute.detour(reached, limit, detourWidth, step -> {
-                        Check candidate = inspect(position(step));
-                        if (candidate == Check.Unloaded) unloaded[0] = true;
-                        return candidate.usable();
-                    }));
-                    if (detour.isEmpty()) {
-                        if (unloaded[0]) {
-                            waitForChunk(position(straight));
-                            return;
-                        }
-                        stop("No safe detour: %s.", reason(ahead));
-                        return;
-                    }
-                }
+                } else if (!planDetour(ahead)) return;
             }
             if (next == null) next = detour.removeFirst();
             stepTicks = 0;
@@ -379,8 +406,13 @@ public final class AutoTunneler extends Module {
             waitForChunk(destination);
             return;
         }
-        if (!check.usable() || obstructedByEntity(here, destination)) {
-            stop("Stopped: %s.", check.usable() ? "an entity is in the tunnel" : reason(check));
+        if (!check.usable()) {
+            if (canReplan(here)) planDetour(check);
+            else stop("Stopped: %s.", reason(check));
+            return;
+        }
+        if (obstructedByEntity(here, destination)) {
+            stop("Stopped: an entity is in the tunnel.");
             return;
         }
         chunkWait.clear();
@@ -396,6 +428,63 @@ public final class AutoTunneler extends Module {
             if (pauseForDiamond(destination)) return;
             mineAt = check == Check.MineHead ? destination.above() : destination;
         }
+    }
+
+    private boolean planDetour(Check obstacle) {
+        var deferred = chunkWait.deferDetour(reached, this::hasLoadedChunk);
+        if (deferred != null) {
+            waitForChunk(deferred, reached);
+            return false;
+        }
+        var model = routeCost();
+        var survey = terrainSurvey(model.preference() == Preference.Fastest);
+        var plan = TunnelRoute.detour(reached, limit, detourWidth, lookAhead, routeHeading(), model,
+            step -> survey.column(position(step)));
+        if (plan.steps().isEmpty()) {
+            if (plan.unloaded() != null) {
+                BlockPos column = position(plan.unloaded());
+                waitForChunk(TunnelChunkWait.Dependency.forBlock(column, survey.missingBlock(column)), reached);
+            } else stop("No safe detour: %s.", reason(obstacle));
+            return false;
+        }
+        // The previous digging target may still be owned by vanilla. Start the new route from a clean state.
+        cancelMining();
+        confirmation.clear();
+        chunkWait.clear();
+        detour.clear();
+        detour.addAll(plan.steps());
+        next = null;
+        status = "Detour planned: " + reason(obstacle);
+        return true;
+    }
+
+    private TunnelCost.Model routeCost() {
+        return new TunnelCost.Model(detourPreference.get(), turnSpeed.get());
+    }
+
+    private Heading routeHeading() {
+        Direction facing = Direction.fromYRot(player.getYRot());
+        if (facing == forward) return Heading.Forward;
+        if (facing == side) return Heading.Right;
+        return facing == side.getOpposite() ? Heading.Left : Heading.Back;
+    }
+
+    private TunnelTerrainSurvey terrainSurvey(boolean estimateDigging) {
+        var chunks = new TunnelChunkSnapshot<LevelChunk>(this::loadedChunk);
+        return new TunnelTerrainSurvey(pos -> cell(pos, chunks),
+            estimateDigging ? pos -> estimatedBreakTicks(pos, chunks) : pos -> 0);
+    }
+
+    private int estimatedBreakTicks(BlockPos pos, TunnelChunkSnapshot<LevelChunk> chunks) {
+        // Only the two mineable blocks of an already checked column are considered.
+        if (player.isCreative()) return TunnelCost.breakTicks(0, true);
+        var chunk = chunks.get(pos);
+        float progress = chunk == null ? 0 : chunk.getBlockState(pos).getDestroyProgress(player, level, pos);
+        return TunnelCost.breakTicks(progress, false);
+    }
+
+    private boolean canReplan(BlockPos here) {
+        return detourWidth > 0 && next != null && !recovery.active() && here.equals(position(reached)) && centered(here);
     }
 
     public boolean watchesServerBlocks() {
@@ -428,11 +517,12 @@ public final class AutoTunneler extends Module {
             return false;
         }
         pendingRaidUse = null;
+        raidUseSettleTicks = RAID_USE_SETTLE_TICKS;
         return true;
     }
 
     public boolean releasingSneakForRaidUse() {
-        return controlsRaidBody() && (pendingRaidUse != null || mc.options.keyUse.isDown());
+        return controlsRaidBody() && (pendingRaidUse != null || raidUseSettleTicks > 0 || mc.options.keyUse.isDown());
     }
 
     public boolean controlsRaidBody() {
@@ -625,11 +715,15 @@ public final class AutoTunneler extends Module {
             status = "Preview: " + reason(footing);
             return;
         }
-        preview = TunnelPreview.survey(length.get(), width.get(), step -> inspect(position(step)),
+        var survey = terrainSurvey(true);
+        preview = TunnelPreview.survey(length.get(), width.get(), detourLookAhead.get(), previewDistance.get(), routeCost(),
+            step -> survey.column(position(step)),
             step -> pauseOnDiamond.get() && !mineVisibleDiamonds.get() && visibleDiamond(position(step)) != null);
-        status = preview.diamond() ? "Preview: diamond pause"
-            : preview.obstruction() != null ? "Preview: " + reason(preview.obstruction())
-            : "Preview: " + preview.advance() + " blocks";
+        String progress = preview.advance() + " ahead, " + preview.blocksToMine() + " to mine, ~"
+            + ((preview.estimatedTicks() + 19) / 20) + " s";
+        status = preview.diamond() ? "Diamond pause after " + progress
+            : preview.obstruction() != null ? "Preview: " + reason(preview.obstruction()) + " after " + progress
+            : "Preview: " + progress;
     }
 
     @EventHandler
@@ -665,6 +759,12 @@ public final class AutoTunneler extends Module {
         }
         if (actual == Check.Unloaded) {
             waitForChunk(destination);
+            return true;
+        }
+        if (current == Check.Clear && !actual.usable() && wallColumn == null && canReplan(player.blockPosition())) {
+            // Let the next Pre tick select a new route; do not mine the changed column this tick.
+            cancelMining();
+            mineAt = null;
             return true;
         }
         Check expected = mineAt.equals(destination) ? Check.MineFeet : Check.MineHead;
@@ -804,6 +904,10 @@ public final class AutoTunneler extends Module {
             waitForChunk(walkTo);
             return SNEAK;
         }
+        if (current == Check.Clear && !destination.usable() && canReplan(player.blockPosition())) {
+            walkTo = null;
+            return SNEAK;
+        }
         if (current != Check.Clear || destination != Check.Clear || obstructedByEntity(player.blockPosition(), walkTo)) {
             stop("Stopped: walking conditions changed.");
             return SNEAK;
@@ -832,8 +936,12 @@ public final class AutoTunneler extends Module {
     private Check inspect(BlockPos pos) { return TunnelSafety.inspect(pos, this::cell); }
 
     private Cell cell(BlockPos pos) {
+        return cell(pos, null);
+    }
+
+    private Cell cell(BlockPos pos, @Nullable TunnelChunkSnapshot<LevelChunk> chunks) {
         if (level.isOutsideBuildHeight(pos) || !level.getWorldBorder().isWithinBounds(pos)) return Cell.Unknown;
-        var chunk = level.getChunkSource().getChunk(pos.getX() >> 4, pos.getZ() >> 4, ChunkStatus.FULL, false);
+        var chunk = chunks == null ? loadedChunk(pos.getX() >> 4, pos.getZ() >> 4) : chunks.get(pos);
         if (chunk == null) return Cell.Unloaded;
         var state = chunk.getBlockState(pos);
         if (!state.getFluidState().isEmpty()) return Cell.Fluid;
@@ -953,14 +1061,31 @@ public final class AutoTunneler extends Module {
         stall.clear();
     }
 
+    private @Nullable LevelChunk loadedChunk(int x, int z) {
+        return level.getChunkSource().getChunk(x, z, ChunkStatus.FULL, false);
+    }
+
+    private boolean hasLoadedChunk(ChunkPos pos) {
+        return loadedChunk(pos.x(), pos.z()) != null;
+    }
+
     private void waitForChunk(BlockPos column) {
+        var inspected = TunnelSafety.inspectDetails(column, this::cell);
+        waitForChunk(TunnelChunkWait.Dependency.forBlock(column, inspected.missingBlock()), null);
+    }
+
+    private void waitForChunk(TunnelChunkWait.Dependency dependency, TunnelRoute.@Nullable Step detourOrigin) {
         cancelMining();
         mineAt = walkTo = null;
-        if (chunkWait.timedOut(column, chunkWaitSeconds.get())) {
-            stop("Stopped: chunk did not load after %s seconds.", chunkWaitSeconds.get());
+        chunkWait.detourFrom(detourOrigin);
+        int limitSeconds = chunkWaitSeconds.get();
+        if (chunkWait.timedOut(dependency, limitSeconds)) {
+            stop("Stopped: a required chunk did not load after %s seconds.", limitSeconds);
         } else {
             trace.transition(TunnelTrace.Kind.CHUNK_WAIT);
-            status = "Waiting for chunk";
+            ChunkPos chunk = dependency.chunk();
+            String progress = chunkWait.elapsedSeconds() + (limitSeconds == 0 ? "s" : "/" + limitSeconds + "s");
+            status = "Waiting for chunk (" + chunk.x() + ", " + chunk.z() + ") " + progress;
         }
     }
 

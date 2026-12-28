@@ -10,6 +10,7 @@ import meteordevelopment.meteorclient.events.entity.player.ClipAtLedgeEvent;
 import meteordevelopment.meteorclient.events.game.GameLeftEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.mixin.KeyMappingAccessor;
+import meteordevelopment.meteorclient.mixininterface.IPlayPing;
 import meteordevelopment.meteorclient.gui.GuiTheme;
 import meteordevelopment.meteorclient.gui.GuiKeyEvents;
 import meteordevelopment.meteorclient.gui.WidgetScreen;
@@ -43,25 +44,45 @@ import meteordevelopment.meteorclient.settings.Settings;
 import meteordevelopment.meteorclient.renderer.text.TextRenderer;
 import meteordevelopment.meteorclient.renderer.text.VanillaTextRenderer;
 import meteordevelopment.meteorclient.systems.config.Config;
+import meteordevelopment.meteorclient.systems.hud.Hud;
+import meteordevelopment.meteorclient.systems.hud.elements.MeteorTextHud;
+import meteordevelopment.meteorclient.systems.hud.elements.StatusPanelHud;
+import meteordevelopment.meteorclient.systems.hud.elements.TextHud;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.systems.modules.misc.Troubleshooting;
+import meteordevelopment.meteorclient.systems.modules.misc.PlayerFinder;
 import meteordevelopment.meteorclient.systems.modules.misc.AutoReconnect;
 import meteordevelopment.meteorclient.systems.modules.combat.KillAura;
 import meteordevelopment.meteorclient.systems.modules.movement.Scaffold;
+import meteordevelopment.meteorclient.systems.modules.render.Freecam;
+import meteordevelopment.meteorclient.systems.modules.render.RaidView;
+import meteordevelopment.meteorclient.systems.modules.world.ChunkInsights;
 import meteordevelopment.meteorclient.systems.modules.world.AutoTunneler;
+import meteordevelopment.meteorclient.systems.modules.world.PlayerActivityScanner;
+import meteordevelopment.meteorclient.systems.modules.world.SpawnerFinder;
+import meteordevelopment.meteorclient.systems.modules.player.AutoRtp;
 import meteordevelopment.meteorclient.systems.modules.player.AutoClicker;
 import meteordevelopment.meteorclient.systems.modules.render.Zoom;
 import meteordevelopment.meteorclient.systems.modules.render.ESP;
 import meteordevelopment.meteorclient.systems.modules.render.StorageESP;
 import meteordevelopment.meteorclient.utils.misc.Keybind;
+import meteordevelopment.meteorclient.utils.misc.MeteorStarscript;
 import meteordevelopment.meteorclient.utils.misc.input.Input;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.listeners.ConsumerListener;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.input.MouseButtonInfo;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.protocol.game.ClientboundBlockEventPacket;
+import net.minecraft.network.protocol.game.ClientboundLevelEventPacket;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.LevelEvent;
 
 import java.util.List;
 
@@ -77,6 +98,26 @@ import static meteordevelopment.meteorclient.utils.Utils.getWindowWidth;
 /** Runs inside an initialized client; the caller supplies the active theme. */
 public final class GuiInteractionRegressionTest {
     public static void run(GuiTheme theme) throws Exception {
+        check(meteordevelopment.meteorclient.utils.Utils.renderFrameId > 0, "the client has a render frame tick for ESP cache freshness");
+        statusPanelSettingsAvailable();
+        var markers = Modules.get().get(meteordevelopment.meteorclient.systems.modules.render.ServerMarker.class);
+        check(markers != null && !markers.isActive(), "Server Marker is registered and off by default");
+        check(net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.getGlobalReceivers()
+            .contains(meteordevelopment.markers.ServerMarkerPayload.TYPE.id()), "the marker payload is registered in the loaded client");
+        var esp = Modules.get().get(ESP.class);
+        check(esp.settings.get("player-packet-reports") instanceof BoolSetting playerPackets && !playerPackets.get(),
+            "unverified player packet reports are opt-in");
+        var serverMarkers = esp.settings.get("server-markers", Boolean.class);
+        check(serverMarkers != null && !serverMarkers.get(),
+            "server marker visuals in ESP are opt-in");
+        savedPingPresetUsesLatencyDisplay();
+        playerActivityScannerGates(theme);
+        freecamTunnelSettings();
+        baseLeadDisplaySettings();
+        playerFinderControls(theme);
+        spawnerFinderControls(theme);
+        autoRtpContinuesPastThirtyTrips();
+        droppedItemFinderControls(theme);
         offscreenChildDoesNotHideFollowingChild();
         pointerCoordinatesAfterLayoutAndScroll(theme);
         releaseDuringTextInputClearsKeyState();
@@ -117,6 +158,244 @@ public final class GuiInteractionRegressionTest {
         workspaceExplainsMissingPathingModules(theme);
         rejectedSettingsReportFailure();
         zoomRestoresCameraOnGameLeft();
+    }
+
+    private static void statusPanelSettingsAvailable() {
+        var info = Hud.get().infos.get("status-panel");
+        check(info != null, "status panel must be available in the HUD editor");
+        var panel = info.create();
+        check(panel instanceof StatusPanelHud, "status panel must create the correct HUD element");
+        var columns = panel.settings.get("columns", Integer.class);
+        check(columns != null && columns.set(3) && columns.get() == 3, "status panel column setting must be adjustable");
+        var camera = panel.settings.get("camera-coordinates", Boolean.class);
+        check(camera != null && !camera.get() && camera.set(true) && camera.get(), "optional coordinates must be configurable");
+        check(panel.settings.get("card-background") != null, "status panel card color must be configurable");
+    }
+
+    private static void savedPingPresetUsesLatencyDisplay() {
+        check(IPlayPing.class.isAssignableFrom(ClientPacketListener.class), "the client play listener supports RTT probes");
+        var original = (TextHud) MeteorTextHud.INFO.create();
+        original.text.set("Ping: #1{ping}");
+        var loaded = ((TextHud) MeteorTextHud.INFO.create()).fromTag(original.toTag());
+        check("Ping: --".equals(MeteorStarscript.run(MeteorStarscript.compile(loaded.text.get()))),
+            "the saved Ping preset upgrades and shows no measurement outside a world");
+        original.text.set("Custom ping: {ping + 1}");
+        loaded.fromTag(original.toTag());
+        check(original.text.get().equals(loaded.text.get())
+            && "Custom ping: 1".equals(MeteorStarscript.run(MeteorStarscript.compile(loaded.text.get()))),
+            "custom ping scripts remain unchanged and numeric");
+    }
+
+    private static void freecamTunnelSettings() {
+        var camera = Modules.get().get(Freecam.class);
+        check(camera != null, "Freecam must be registered");
+        var highlight = (BoolSetting) camera.settings.get("highlight-tunnels");
+        var radius = (IntSetting) camera.settings.get("tunnel-scan-radius");
+        check(highlight != null && !highlight.get() && radius != null && radius.get() == 4,
+            "Freecam tunnel overlay is available with opt-in defaults");
+        try {
+            highlight.set(true);
+            check(radius.set(0) && radius.set(32) && !radius.set(33), "tunnel scan supports all loaded chunks and a wider bounded radius");
+            check(!camera.wantsTunnelOverlay(), "inactive Freecam does not scan tunnels");
+        } finally {
+            highlight.set(false);
+            radius.set(4);
+        }
+    }
+
+    private static void baseLeadDisplaySettings() {
+        var insights = new ChunkInsights();
+        var limit = (IntSetting) insights.settings.get("base-lead-display-limit");
+        check(limit != null && limit.get() == 128 && limit.set(256) && !limit.set(257),
+            "the base lead display supports more results and still has a fixed maximum");
+    }
+
+    private static void playerActivityScannerGates(GuiTheme theme) {
+        check(Modules.get().get(PlayerActivityScanner.class) != null, "activity scanner must be registered");
+        var scanner = new PlayerActivityScanner();
+        check(scanner.getWidget(theme) != null, "activity scanner evidence widget must be available");
+        var blocks = (BoolSetting) scanner.settings.get("block-updates");
+        var breaks = (BoolSetting) scanner.settings.get("break-reports");
+        var sounds = (BoolSetting) scanner.settings.get("storage-sounds");
+        var actions = (BoolSetting) scanner.settings.get("storage-actions");
+        var terrain = (BoolSetting) scanner.settings.get("chunk-insights-leads");
+        var context = (BoolSetting) scanner.settings.get("packet-context");
+        check(blocks != null && breaks != null && sounds != null && actions != null && terrain != null && context != null,
+            "activity signal settings must exist");
+        check(!scanner.wantsBlockUpdates() && !scanner.wantsBreakReports(), "inactive scanner requests no packet reports");
+        check(!terrain.get(), "terrain survey integration is opt-in");
+        try {
+            scanner.enable();
+            check(scanner.wantsBlockUpdates() && scanner.wantsBreakReports()
+                && scanner.wantsStorageSounds() && scanner.wantsStorageActions(), "active scanner requests enabled sources");
+            check(!scanner.wantsPacketContext(), "packet context is opt-in");
+            context.set(true);
+            check(scanner.wantsPacketContext(), "active scanner requests packet context when enabled");
+            blocks.set(false);
+            breaks.set(false);
+            sounds.set(false);
+            actions.set(false);
+            check(!scanner.wantsBlockUpdates() && !scanner.wantsBreakReports()
+                && !scanner.wantsStorageSounds() && !scanner.wantsStorageActions(), "disabled sources stop requesting packets");
+        } finally {
+            scanner.disable();
+        }
+        check(!scanner.wantsPacketContext(), "inactive scanner stops requesting context");
+    }
+
+    private static void playerFinderControls(GuiTheme theme) {
+        check(Modules.get().get(PlayerFinder.class) != null, "player finder must be registered");
+        var finder = new PlayerFinder();
+        check(finder.getWidget(theme) != null, "player finder report widget must be available");
+        check(finder.settings.get("search") != null && finder.settings.get("server-locator-reports") != null,
+            "player finder exposes search and server locator options");
+        check(finder.settings.get("remember-last-seen") != null && finder.settings.get("last-seen-markers") != null,
+            "historical observations and their markers can be configured separately");
+        var reports = (BoolSetting) finder.settings.get("unknown-break-reports");
+        var positions = (BoolSetting) finder.settings.get("untracked-position-reports");
+        check(reports != null && finder.settings.get("unknown-break-markers") != null, "unknown reports and markers are configurable");
+        check(finder.settings.get("unknown-break-trails") != null, "unknown break trails are configurable");
+        check(positions != null && finder.settings.get("untracked-position-markers") != null, "untracked positions are configurable");
+        check(!finder.wantsUnknownBreakReports() && !finder.wantsUntrackedPositions(), "inactive finder requests no reports");
+        finder.enable();
+        try {
+            check(finder.wantsUnknownBreakReports(), "active finder requests unknown break reports");
+            check(finder.wantsUntrackedPositions(), "active finder requests untracked position reports");
+            reports.set(false);
+            positions.set(false);
+            check(!finder.wantsUnknownBreakReports(), "disabled reports stop requesting packets");
+            check(!finder.wantsUntrackedPositions(), "disabled positions stop requesting packets");
+        } finally {
+            finder.disable();
+        }
+    }
+
+    private static void spawnerFinderControls(GuiTheme theme) {
+        check(Modules.get().get(SpawnerFinder.class) != null, "spawner finder must be registered");
+        var finder = new SpawnerFinder();
+        check(finder.getWidget(theme) != null, "spawner finder report widget must be available");
+        check(finder.settings.get("scan-loaded-block-states") instanceof BoolSetting terrain && terrain.get(),
+            "full-height spawner detection is enabled by default");
+        check(finder.settings.get("spawner-order").get().toString().equals("Nearest"),
+            "the default spawner order retains nearest-first markers");
+        check(finder.settings.get("spawner-data-reports") instanceof BoolSetting data && !data.get(),
+            "standalone spawner data reports are opt-in");
+        var events = (BoolSetting) finder.settings.get("server-events");
+        var levelEvent = new ClientboundLevelEventPacket(LevelEvent.PARTICLES_TRIAL_SPAWNER_DETECT_PLAYER, BlockPos.ZERO, 2, false);
+        var blockEvent = new ClientboundBlockEventPacket(BlockPos.ZERO, Blocks.SPAWNER, 1, 0);
+        check(events != null && !finder.wantsWorldEvent(levelEvent) && !finder.wantsBlockEvent(blockEvent),
+            "inactive finder requests no spawner packets");
+        finder.enable();
+        try {
+            check(finder.wantsWorldEvent(levelEvent) && finder.wantsBlockEvent(blockEvent), "active finder requests relevant packets");
+            check(!finder.wantsWorldEvent(new ClientboundLevelEventPacket(LevelEvent.PARTICLES_MOBBLOCK_SPAWN, BlockPos.ZERO, 0, true)),
+                "global event positions are not requested");
+            events.set(false);
+            check(!finder.wantsWorldEvent(levelEvent) && !finder.wantsBlockEvent(blockEvent), "disabled events stop packet requests");
+        } finally {
+            finder.disable();
+        }
+    }
+
+    private static void autoRtpContinuesPastThirtyTrips() throws Exception {
+        var module = new AutoRtp();
+        check(module.settings.get("trip-limit") == null, "trip limit setting must be removed");
+        var legacySetting = new CompoundTag();
+        legacySetting.putString("name", "trip-limit");
+        legacySetting.putInt("value", 30);
+        var settings = new ListTag();
+        settings.add(legacySetting);
+        var group = new CompoundTag();
+        group.put("settings", settings);
+        module.settings.getDefaultGroup().fromTag(group);
+
+        module.enable();
+        module.onActivate();
+        try {
+            var sessionField = AutoRtp.class.getDeclaredField("session");
+            sessionField.setAccessible(true);
+            Object session = sessionField.get(module);
+            var finish = AutoRtp.class.getDeclaredMethod("finish", Object.class, String.class, boolean.class);
+            finish.setAccessible(true);
+            for (int i = 0; i < 35; i++) finish.invoke(module, session, null, true);
+            var trips = AutoRtp.class.getDeclaredField("trips");
+            trips.setAccessible(true);
+            check(module.isActive() && trips.getLong(module) == 35, "Auto RTP must continue beyond 30 trips");
+            trips.setLong(module, Integer.MAX_VALUE);
+            finish.invoke(module, session, null, true);
+            check(module.isActive() && trips.getLong(module) == (long) Integer.MAX_VALUE + 1,
+                "the trip counter must not overflow at the integer limit");
+        } finally {
+            module.onDeactivate();
+            module.disable();
+        }
+    }
+
+    private static void droppedItemFinderControls(GuiTheme theme) {
+        var esp = new ESP();
+        var enabled = (BoolSetting) esp.settings.get("dropped-item-finder");
+        var sampling = esp.settings.get("drop-sampling", ESP.DropSampling.class);
+        var limit = esp.settings.get("drop-sample-limit", Integer.class);
+        var displayLimit = esp.settings.get("drop-display-limit", Integer.class);
+        var interval = esp.settings.get("drop-scan-interval", Integer.class);
+        var beams = (BoolSetting) esp.settings.get("drop-beams");
+        var countPanel = (BoolSetting) esp.settings.get("drop-count-panel");
+        var packetReports = (BoolSetting) esp.settings.get("drop-packet-reports");
+        var pickupReports = (BoolSetting) esp.settings.get("drop-pickup-reports");
+        var order = esp.settings.get("drop-order", ESP.DropOrder.class);
+        var labelScale = esp.settings.get("drop-label-scale", Double.class);
+        var beamHeight = esp.settings.get("drop-beam-height", Integer.class);
+        check(enabled != null && sampling != null && sampling.get() == ESP.DropSampling.Balanced,
+            "drop finder offers balanced near and far sampling");
+        check(limit != null && limit.get() == 512 && limit.set(4096) && limit.set(1024), "drop sample capacity supports existing and expanded bounds");
+        check(displayLimit != null && displayLimit.get() == 64 && displayLimit.set(256) && displayLimit.set(128), "drop display limit supports denser scenes");
+        check(order != null && order.get() == ESP.DropOrder.Balanced && order.set(ESP.DropOrder.Nearest), "balanced and nearest ordering are available");
+        check(labelScale != null && labelScale.get() == 1.25 && labelScale.set(2.0), "item label size is configurable");
+        check(beamHeight != null && beamHeight.get() == 8 && beamHeight.set(32), "item beam height is configurable");
+        check(interval != null && interval.get() == 3, "the default drop scan interval is three ticks");
+        check(beams != null && beams.get() && countPanel != null && countPanel.get(), "drop beams and count panel default to enabled");
+        check(packetReports != null && packetReports.get(), "packet reports default to enabled");
+        check(pickupReports != null && pickupReports.get() && !esp.wantsDropPickupReports(), "inactive ESP does not request pickup reports");
+        check(!esp.wantsDroppedItemUpdates(), "inactive ESP does not request item metadata");
+        check(!esp.wantsDropSpawnReports(), "inactive ESP does not receive spawn reports");
+        esp.enable();
+        try {
+            enabled.set(true);
+            check(esp.wantsDroppedItemUpdates(), "enabled drop finder requests item metadata");
+            check(esp.wantsDropSpawnReports(), "enabled drop finder requests spawn reports");
+            check(esp.wantsDropPickupReports(), "enabled drop finder requests pickup reports");
+            pickupReports.set(false);
+            check(!esp.wantsDropPickupReports() && esp.wantsDroppedItemUpdates(), "pickup reports can be disabled independently");
+            packetReports.set(false);
+            check(!esp.wantsDropSpawnReports() && esp.wantsDroppedItemUpdates(), "packet reports can be disabled independently");
+            check(sampling.set(ESP.DropSampling.Nearest), "nearest-only sampling remains selectable");
+            var range = esp.settings.get("drop-range", Integer.class);
+            var minimum = esp.settings.get("drop-minimum-distance", Integer.class);
+            var height = esp.settings.get("drop-height", Integer.class);
+            check(range.set(100) && minimum.set(20) && height.set(30), "range filters are configurable");
+            var allDistances = findButton(esp.getWidget(theme), "All distances / heights");
+            check(allDistances != null && allDistances.action != null, "maximum range action is available");
+            allDistances.action.run();
+            check(range.get() == 0 && minimum.get() == 0 && height.get() == 0, "range action includes every distance and height");
+            enabled.set(false);
+            check(!esp.wantsDroppedItemUpdates(), "disabled drop finder stops requesting item metadata");
+        } finally {
+            esp.disable();
+        }
+
+        var rtp = new AutoRtp();
+        var range = rtp.settings.get("item-range", Integer.class);
+        var stopOnItem = (BoolSetting) rtp.settings.get("stop-on-item");
+        check(range != null && range.get() == 0, "new Auto RTP configurations search all received item distances");
+        rtp.enable();
+        try {
+            stopOnItem.set(true);
+            check(rtp.wantsItemUpdates(), "enabled item survey requests item metadata");
+            stopOnItem.set(false);
+            check(!rtp.wantsItemUpdates(), "disabled item survey stops requesting item metadata");
+        } finally {
+            rtp.disable();
+        }
     }
 
     private static void removedAccountAndProxyControls() {
@@ -1093,6 +1372,51 @@ public final class GuiInteractionRegressionTest {
         check(hasLabel(screen.windowTree(), "Projectile Monitor"), "rebuilding custom controls must preserve the settings filter");
 
         var storage = new StorageESP();
+        var storageBackground = storage.settings.get("label-background", Boolean.class);
+        check(storageBackground != null && !storageBackground.get(), "storage label panels are off by default");
+        var espBackground = new ESP().settings.get("label-background", Boolean.class);
+        check(espBackground != null && !espBackground.get(), "ESP label panels are off by default");
+        var reports = (BoolSetting) storage.settings.get("packet-report-markers");
+        var unloaded = (BoolSetting) storage.settings.get("unloaded-storage-updates");
+        check(reports != null && unloaded != null && !unloaded.get(), "unloaded storage reports must be opt-in");
+        check(storage.settings.get("group-browser-order") != null, "storage group ordering must be configurable");
+        var preset = findButton(storage.getWidget(theme), "Readable Storage Markers");
+        var liveLabels = storage.settings.get("live-storage-labels", Boolean.class);
+        var contrast = storage.settings.get("high-contrast-labels", Boolean.class);
+        var verticalOffset = storage.settings.get("label-vertical-offset", Boolean.class);
+        var liveRange = storage.settings.get("live-label-range", Integer.class);
+        var selectedBlocks = storage.settings.get("storage-blocks").get();
+        check(preset != null && preset.action != null && liveLabels != null && contrast != null && verticalOffset != null
+            && liveRange != null && liveRange.set(72), "readable storage controls and ordinary label range are available");
+        preset.action.run();
+        check(!storageBackground.get(), "readable storage preset keeps panel-free labels");
+        check(storage.settings.get("mode").get() == StorageESP.Mode.Box && liveLabels.get() && contrast.get() && verticalOffset.get(),
+            "the preset switches to the readable geometry and labels");
+        check(liveRange.get() == 72 && storage.settings.get("storage-blocks").get().equals(selectedBlocks)
+            && !reports.get() && !unloaded.get(), "the readability preset leaves the detection scope alone");
+        check(meteordevelopment.meteorclient.renderer.Fonts.RENDERER != null, "the client font is ready for high contrast labels");
+        var depth = storage.settings.get("deep-storage-only", Boolean.class);
+        var ceiling = storage.settings.get("max-storage-y", Integer.class);
+        check(!depth.get() && ceiling.set(-24), "existing storage layouts retain all heights");
+        var deepPreset = findButton(storage.getWidget(theme), "Focus on Deep Storage");
+        check(deepPreset != null && deepPreset.action != null, "deep storage preset is available");
+        deepPreset.action.run();
+        check(depth.get() && ceiling.get() == -24 && liveRange.get() == 0
+            && storage.settings.get("storage-groups", Boolean.class).get(),
+            "deep storage preserves the chosen Y and sets up group and distance visibility");
+        try {
+            reports.set(true);
+            unloaded.set(true);
+            check(!storage.wantsUnloadedBlockReports(), "inactive storage ESP must not subscribe to block reports");
+            storage.enable();
+            check(storage.wantsUnloadedBlockReports(), "enabled packet and unloaded options must request block reports");
+            reports.set(false);
+            check(!storage.wantsUnloadedBlockReports(), "disabling packet markers stops block reports");
+        } finally {
+            storage.disable();
+            unloaded.set(false);
+            reports.set(false);
+        }
         var finder = (BoolSetting) storage.settings.get("received-item-finder");
         var journal = (BoolSetting) storage.settings.get("received-item-journal");
         var storageScreen = new ModuleProbe(theme, storage);
@@ -1345,12 +1669,34 @@ public final class GuiInteractionRegressionTest {
     }
 
     private static void tunnelerUnlimitedButton(GuiTheme theme) {
+        var follow = (BoolSetting) new RaidView().settings.get("follow-player");
+        check(follow != null && follow.get() && follow.set(false), "Raid View should allow player following to be disabled");
         var tunneler = new AutoTunneler();
         var length = (IntSetting) tunneler.settings.get("length");
         check(length.get() == 0, "new tunneler configurations should default to unlimited length");
+        var width = (IntSetting) tunneler.settings.get("detour-width");
+        var lookAhead = (IntSetting) tunneler.settings.get("detour-look-ahead");
+        check(width != null && width.get() == 3 && width.set(12) && !width.set(13),
+            "the saved detour width retains its default and can be increased");
+        check(lookAhead != null && lookAhead.get() == 24 && lookAhead.set(48) && !lookAhead.set(49),
+            "the detour look-ahead is wider by default and remains bounded");
+        check(lookAhead.isVisible() && width.set(0) && !lookAhead.isVisible(),
+            "setting the width to zero disables detours and hides the look-ahead control");
+        var preference = tunneler.settings.get("detour-preference");
+        check(preference != null && preference.get().toString().equals("Fastest") && preference.parse("Shortest")
+            && !preference.isVisible() && width.set(3) && preference.isVisible(),
+            "detour preference defaults to estimated time and preserves the shortest option");
+        var previewOnly = (BoolSetting) tunneler.settings.get("preview-only");
+        var previewDistance = (IntSetting) tunneler.settings.get("preview-distance");
+        check(previewDistance != null && previewDistance.get() == 8 && !previewDistance.isVisible()
+            && previewOnly.set(true) && previewDistance.isVisible() && previewDistance.set(48) && !previewDistance.set(49),
+            "the preview can be extended but stays bounded");
         check(length.set(32), "a finite length remains available");
         var button = findButton(tunneler.getWidget(theme), "Set Unlimited Length");
         check(button != null && button.action != null, "unlimited button should be available");
+        var terrainLimits = findButton(tunneler.getWidget(theme), "Show Terrain Limits");
+        check(terrainLimits != null && terrainLimits.action != null, "terrain limits are visible in the module panel");
+        terrainLimits.action.run(); // No world is open in this fixture.
         var copyStop = findButton(tunneler.getWidget(theme), "Copy Last Stop");
         check(copyStop != null && copyStop.action != null, "last-stop diagnostic should be accessible");
         button.action.run();
@@ -1362,6 +1708,10 @@ public final class GuiInteractionRegressionTest {
 
     private static void scaffoldProtectsLedgesWithoutPlacementInput() {
         var scaffold = new Scaffold();
+        var placeDelay = (IntSetting) scaffold.settings.get("natural-place-delay");
+        var turnSpeed = (IntSetting) scaffold.settings.get("natural-turn-speed");
+        check(placeDelay.get() == 1 && placeDelay.set(4), "automatic Scaffold supports both fast and slower placement");
+        check(turnSpeed.get() == 30 && turnSpeed.set(12), "Scaffold allows the earlier turn speed");
         var options = MeteorClient.mc.options;
         var use = options.keyUse;
         var jump = options.keyJump;

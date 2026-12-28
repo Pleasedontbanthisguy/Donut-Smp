@@ -4,6 +4,9 @@
  */
 package meteordevelopment.meteorclient.systems.modules.world;
 
+import meteordevelopment.meteorclient.systems.modules.world.TunnelCost.Column;
+import meteordevelopment.meteorclient.systems.modules.world.TunnelCost.Heading;
+import meteordevelopment.meteorclient.systems.modules.world.TunnelCost.Model;
 import meteordevelopment.meteorclient.systems.modules.world.TunnelRoute.Step;
 import meteordevelopment.meteorclient.systems.modules.world.TunnelSafety.Check;
 
@@ -15,53 +18,60 @@ import java.util.function.Predicate;
 
 /** A terrain snapshot for display. Mining still checks the next column right before acting. */
 final class TunnelPreview {
+    static final int DEFAULT_DISPLAY_DISTANCE = 8;
+    static final int MAX_DISPLAY_DISTANCE = 48;
     enum Kind { Clear, Dig, Detour, Hazard, Diamond }
     record Mark(Step step, Kind kind) {}
-    record Survey(List<Mark> marks, int advance, Check obstruction, boolean diamond) {
+    record Survey(List<Mark> marks, int advance, Check obstruction, boolean diamond, int blocksToMine, int estimatedTicks) {
         Survey { marks = List.copyOf(marks); }
     }
 
-    static Survey survey(int length, int width, Function<Step, Check> inspect, Predicate<Step> diamondPause) {
+    static Survey survey(int length, int width, int detourLookAhead, int displayDistance, Model cost,
+                         Function<Step, Column> inspect, Predicate<Step> diamondPause) {
         var marks = new ArrayList<Mark>();
-        var seen = new HashMap<Step, Check>();
-        Function<Step, Check> read = step -> seen.computeIfAbsent(step, inspect);
-        int horizon = length == 0 ? TunnelRoute.LOOK_AHEAD : Math.min(length, TunnelRoute.LOOK_AHEAD);
+        var seen = new HashMap<Step, Column>();
+        Function<Step, Column> read = step -> seen.computeIfAbsent(step, inspect);
+        int horizon = length == 0 ? displayDistance : Math.min(length, displayDistance);
         Step current = new Step(0, 0);
-        int advance = 0;
+        Heading heading = Heading.Forward;
+        int advance = 0, blocksToMine = 0, ticks = 0;
         while (current.forward() < horizon) {
             var ahead = new Step(current.forward() + 1, current.side());
-            Check check = read.apply(ahead);
+            Check check = read.apply(ahead).check();
             if (check == Check.Unloaded) {
                 marks.add(new Mark(ahead, Kind.Hazard));
-                return new Survey(marks, advance, Check.Unloaded, false);
+                return new Survey(marks, advance, Check.Unloaded, false, blocksToMine, ticks);
             }
             boolean detouring = !check.usable();
             List<Step> path;
             if (detouring) {
                 marks.add(new Mark(ahead, Kind.Hazard));
-                // Use the real trip limit so the edge of the preview is not mistaken for an impassable route.
-                boolean[] unloaded = {false};
-                path = TunnelRoute.detour(current, length, width, step -> {
-                    Check candidate = read.apply(step);
-                    if (candidate == Check.Unloaded) unloaded[0] = true;
-                    return candidate.usable();
-                });
-                if (path.isEmpty()) return new Survey(marks, advance, unloaded[0] ? Check.Unloaded : check, false);
+                // Use the real search bounds even when the route rejoins beyond the part being drawn.
+                TunnelRoute.Plan plan = TunnelRoute.detour(current, length, width, detourLookAhead, heading, cost, read);
+                path = plan.steps();
+                if (path.isEmpty()) {
+                    return new Survey(marks, advance, plan.unloaded() == null ? check : Check.Unloaded, false, blocksToMine, ticks);
+                }
             } else path = List.of(ahead);
 
             for (Step step : path) {
-                if (step.forward() > horizon) return new Survey(marks, advance, null, false);
+                if (step.forward() > horizon) return new Survey(marks, advance, null, false, blocksToMine, ticks);
                 if (diamondPause.test(step)) {
                     marks.add(new Mark(step, Kind.Diamond));
-                    return new Survey(marks, advance, null, true);
+                    return new Survey(marks, advance, null, true, blocksToMine, ticks);
                 }
-                Kind kind = detouring ? Kind.Detour : read.apply(step) == Check.Clear ? Kind.Clear : Kind.Dig;
+                Column column = read.apply(step);
+                Kind kind = detouring ? Kind.Detour : column.check() == Check.Clear ? Kind.Clear : Kind.Dig;
                 marks.add(new Mark(step, kind));
                 advance = Math.max(advance, step.forward());
+                Heading nextHeading = Heading.between(current, step);
+                ticks += cost.estimatedTicks(heading, nextHeading, column);
+                blocksToMine += column.blocksToMine();
+                heading = nextHeading;
                 current = step;
             }
         }
-        return new Survey(marks, advance, null, false);
+        return new Survey(marks, advance, null, false, blocksToMine, ticks);
     }
 
     private TunnelPreview() {}

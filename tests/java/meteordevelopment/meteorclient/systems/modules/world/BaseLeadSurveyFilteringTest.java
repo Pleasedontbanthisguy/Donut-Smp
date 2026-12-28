@@ -18,6 +18,14 @@ public final class BaseLeadSurveyFilteringTest {
         List<BaseLeadClusters.Lead> normal = BaseLeadClusters.find(snapshots, List.of());
         check(normal.size() == 32, "normal view retains its result limit");
         check(normal.stream().noneMatch(lead -> lead.anchor().getX() < 0), "fixture must fill the normal view");
+        var candidates = BaseLeadClusters.candidates(snapshots, List.of());
+        check(BaseLeadClusters.strongest(candidates, 128).size() == 41,
+            "expanded display can show all distinct leads beyond the old cap");
+        var fromCamera = BaseLeadBrowser.visible(candidates, BaseLeadBrowser.Order.Nearest, 9, true, -128, 0, 0, 32);
+        check(fromCamera.getFirst().anchor().getX() == -128,
+            "a nearby weaker lead must survive when stronger leads fill the display cap");
+        var farthest = BaseLeadBrowser.visible(candidates, BaseLeadBrowser.Order.Farthest, 9, true, 2496, 0, 0, 32);
+        check(farthest.getFirst().anchor().getX() == -128, "farthest order ranks all qualifying leads before the cap");
         List<BaseLeadClusters.Lead> filtered = BaseLeadClusters.find(snapshots, List.of(), lead -> lead.anchor().getX() < 0);
         check(filtered.size() == 1 && filtered.getFirst().anchor().getX() == -128,
             "nearby candidate must be filtered before the result cap");

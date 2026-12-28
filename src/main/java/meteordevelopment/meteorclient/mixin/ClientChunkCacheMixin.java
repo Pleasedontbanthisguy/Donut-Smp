@@ -8,6 +8,7 @@ import meteordevelopment.meteorclient.MeteorClient;
 import meteordevelopment.meteorclient.events.world.ChunkViewChangingEvent;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.systems.modules.render.StorageESP;
+import meteordevelopment.meteorclient.systems.modules.world.SpawnerFinder;
 import net.minecraft.client.multiplayer.ClientChunkCache;
 import net.minecraft.client.multiplayer.ClientLevel;
 import org.spongepowered.asm.mixin.Final;
@@ -24,7 +25,7 @@ public abstract class ClientChunkCacheMixin {
 
     @Inject(method = "updateViewCenter", at = @At("HEAD"))
     private void meteor$observeViewCenter(int x, int z, CallbackInfo ci) {
-        if (!meteor$wantsSightings()) return;
+        if (!meteor$wantsViewChanges()) return;
         ClientChunkMapAccessor storage = meteor$storage();
         if (x != storage.meteor$getViewCenterX() || z != storage.meteor$getViewCenterZ()) {
             MeteorClient.EVENT_BUS.post(new ChunkViewChangingEvent(x, z, storage.meteor$getChunkRadius()));
@@ -33,7 +34,7 @@ public abstract class ClientChunkCacheMixin {
 
     @Inject(method = "updateViewRadius", at = @At("HEAD"))
     private void meteor$observeViewRadius(int distance, CallbackInfo ci) {
-        if (!meteor$wantsSightings()) return;
+        if (!meteor$wantsViewChanges()) return;
         ClientChunkMapAccessor storage = meteor$storage();
         int radius = calculateStorageRange(distance);
         if (radius < storage.meteor$getChunkRadius()) {
@@ -45,9 +46,10 @@ public abstract class ClientChunkCacheMixin {
         return (ClientChunkMapAccessor) (Object) ((ClientChunkCacheAccessor) this).meteor$getStorage();
     }
 
-    private boolean meteor$wantsSightings() {
+    private boolean meteor$wantsViewChanges() {
         if (MeteorClient.mc.level != level || !MeteorClient.mc.isSameThread()) return false;
         StorageESP storage = Modules.get().get(StorageESP.class);
-        return storage != null && storage.wantsStorageSightings();
+        SpawnerFinder spawners = Modules.get().get(SpawnerFinder.class);
+        return (storage != null && storage.wantsStorageSightings()) || (spawners != null && spawners.isActive());
     }
 }
